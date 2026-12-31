@@ -1,22 +1,19 @@
-// Main-agent (37-action) and subagent (9-action read-only) Git tool definitions with redacted TUI rendering.
+// Collab-only 8-action Git mutation tool definition (defaultActive: false) with redacted TUI rendering.
 
 import {
 	executeGitAction,
+	type GitAction,
 	type GitActionResult,
 	type GitAuthErrorKind,
 	type GitConflictEntry,
 	type GitExecutionContext,
-	type GitMainAction,
-	type GitReadonlyToolInput,
 	type GitToolInput,
 	type GitWorkspaceMutationInfo,
-	type GitWriteAction,
-	gitMainToolSchema,
-	gitReadonlyToolSchema,
+	gitToolSchema,
 	redactGitCredentials,
 } from "@earendil-works/pi-collab";
 import { Container, Spacer, Text } from "@earendil-works/pi-tui";
-import { type TSchema, Type } from "typebox";
+import { Type } from "typebox";
 import { keyHint } from "../../modes/interactive/components/keybinding-hints.ts";
 import { VisualLinePreview } from "../../modes/interactive/components/visual-truncate.ts";
 import { theme } from "../../modes/interactive/theme/theme.ts";
@@ -29,11 +26,10 @@ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult
 
 const GIT_PREVIEW_LINES = 8;
 
-const mainGitTypeBoxSchema = Type.Unsafe<GitToolInput>(gitMainToolSchema);
-const readonlyGitTypeBoxSchema = Type.Unsafe<GitReadonlyToolInput>(gitReadonlyToolSchema);
+const gitTypeBoxSchema = Type.Unsafe<GitToolInput>(gitToolSchema);
 
 export interface GitToolDetails {
-	readonly action: GitMainAction;
+	readonly action: GitAction;
 	readonly repoRoot?: string;
 	readonly rejectedByUser?: boolean;
 	readonly authErrorKind?: GitAuthErrorKind;
@@ -49,32 +45,24 @@ export interface GitToolOptions {
 	readonly requestGitCredentials?: (
 		ctx: ExtensionToolContext | undefined,
 	) => GitExecutionContext["requestGitCredentials"] | undefined;
-	readonly onMainWriteRejected?: (
-		ctx: ExtensionToolContext | undefined,
-		action: GitWriteAction,
-		summary: string,
-	) => void;
+	readonly onMainWriteRejected?: (ctx: ExtensionToolContext | undefined, action: GitAction, summary: string) => void;
 	readonly onWorkspaceMutated?: (
 		ctx: ExtensionToolContext | undefined,
 		info: GitWorkspaceMutationInfo,
 	) => Promise<void> | void;
 	readonly actor?: GitExecutionContext["actor"];
-	readonly canSubagentExternalRead?: (canonicalKey: string) => boolean;
-	readonly grantSubagentExternalRead?: (canonicalKey: string, allowAll: boolean) => void;
 	readonly baseEnv?: NodeJS.ProcessEnv;
 }
 
 function summarizeGitCallArgs(args: Partial<GitToolInput> | undefined): string {
 	if (!args || !args.action) return "...";
 	const parts: string[] = [args.action];
+	if (args.step && args.step !== "start") parts.push(args.step);
 	if (args.remote) parts.push(args.remote);
 	if (args.branch) parts.push(args.branch);
-	if (args.name) parts.push(args.name);
 	if (args.ref) parts.push(args.ref);
 	if (args.onto) parts.push(args.onto);
-	if (args.url) parts.push(redactGitCredentials(args.url, "full"));
-	if (args.targetDir) parts.push(args.targetDir);
-	if (args.file) parts.push(args.file);
+	if (args.resolution) parts.push(args.resolution);
 	if (args.files && args.files.length > 0) {
 		const listed = args.files.slice(0, 3).join(", ");
 		parts.push(args.files.length > 3 ? `${listed} (+${args.files.length - 3})` : listed);
@@ -135,28 +123,6 @@ function rebuildGitResultComponent(
 	}
 }
 
-function createGitRenderers<TParams extends TSchema>(): Pick<
-	ToolDefinition<TParams, GitToolDetails>,
-	"renderCall" | "renderResult"
-> {
-	return {
-		renderCall(args, _theme, context) {
-			startToolTimer(context);
-			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-			const summary = summarizeGitCallArgs(args as Partial<GitToolInput> | undefined);
-			text.setText(theme.fg("toolTitle", theme.bold(`git ${summary}`)));
-			return text;
-		},
-		renderResult(result, options, _theme, context) {
-			const timerText = toolTimerText(context, options.isPartial);
-			const component = (context.lastComponent as Container | undefined) ?? new Container();
-			rebuildGitResultComponent(component, result, options, context.showImages, timerText);
-			component.invalidate();
-			return component;
-		},
-	};
-}
-
 function formatTruncatedGitResult(actionResult: GitActionResult): {
 	readonly text: string;
 	readonly details: GitToolDetails;
@@ -192,14 +158,13 @@ async function runGitTool(
 	signal: AbortSignal | undefined,
 	ctx: ExtensionToolContext | undefined,
 	options: GitToolOptions | undefined,
-	actor: GitExecutionContext["actor"],
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: GitToolDetails }> {
 	const effectiveCwd = ctx?.cwd ?? cwd;
 	const sessionId = ctx?.sessionManager.getSessionId() ?? "standalone";
 	const execCtx: GitExecutionContext = {
 		sessionId,
 		cwd: effectiveCwd,
-		actor,
+		actor: options?.actor ?? { kind: "main" },
 		isCollabActive: options?.isCollabActive?.(ctx) ?? false,
 		hasUI: ctx?.hasUI ?? false,
 		execProcess: (command, args, execCwd, execOptions) => execCommand(command, [...args], execCwd, execOptions),
@@ -210,8 +175,6 @@ async function runGitTool(
 			? (action, summary) => options.onMainWriteRejected?.(ctx, action, summary)
 			: undefined,
 		onWorkspaceMutated: options?.onWorkspaceMutated ? (info) => options.onWorkspaceMutated?.(ctx, info) : undefined,
-		canSubagentExternalRead: options?.canSubagentExternalRead,
-		grantSubagentExternalRead: options?.grantSubagentExternalRead,
 		baseEnv: options?.baseEnv,
 		signal,
 	};
@@ -227,62 +190,42 @@ async function runGitTool(
 	};
 }
 
-/** Create the main-agent 37-action Git tool definition (defaultActive: true, sequential execution). */
+/** Create the collab-only 8-action Git mutation tool definition (defaultActive: false, sequential execution). */
 export function createMainGitToolDefinition(
 	cwd: string,
 	options?: GitToolOptions,
-): ToolDefinition<typeof mainGitTypeBoxSchema, GitToolDetails> {
+): ToolDefinition<typeof gitTypeBoxSchema, GitToolDetails> {
 	return {
 		name: "git",
 		label: "git",
 		description:
-			"Execute safe, atomic Git operations (9 read-only queries + 28 write operations including init, clone, remotes, fetch, pull, push, branches, tags, explicit-file stage_and_commit, merge/rebase/cherry-pick/revert with structured conflicts, mark_resolved, and restore). Destructive whole-repo operations (reset --hard, clean -fd, add -A/., push --force, tag -f) are forbidden.",
+			"Execute lock-coordinated, approval-gated Git mutation actions in collaboration mode: commit (explicit files), switch (optional create), pull, push (no force/refspec), merge (start/continue/abort), rebase (start/continue/abort), resolve (stage/remove/ours/theirs for unmerged conflicts), and restore (explicit files). Use read-only bash commands for git status/diff/log/show.",
 		promptSnippet:
-			"Run safe atomic Git read and write operations (status, diff, log, commit, branch, merge, conflicts, push, etc.)",
-		parameters: mainGitTypeBoxSchema,
-		defaultActive: true,
+			"Run locked, approval-gated Git writes (commit, switch, pull, push, merge, rebase, resolve, restore)",
+		parameters: gitTypeBoxSchema,
+		defaultActive: false,
 		executionMode: "sequential",
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			return await runGitTool(cwd, params, signal, ctx, options, options?.actor ?? { kind: "main" });
+			return await runGitTool(cwd, params, signal, ctx, options);
 		},
-		...createGitRenderers<typeof mainGitTypeBoxSchema>(),
+		renderCall(args, _theme, context) {
+			startToolTimer(context);
+			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
+			const summary = summarizeGitCallArgs(args as Partial<GitToolInput> | undefined);
+			text.setText(theme.fg("toolTitle", theme.bold(`git ${summary}`)));
+			return text;
+		},
+		renderResult(result, options, _theme, context) {
+			const timerText = toolTimerText(context, options.isPartial);
+			const component = (context.lastComponent as Container | undefined) ?? new Container();
+			rebuildGitResultComponent(component, result, options, context.showImages, timerText);
+			component.invalidate();
+			return component;
+		},
 	};
 }
 
-/** Create the wrapped main-agent Git AgentTool. */
-export function createMainGitTool(
-	cwd: string,
-	options?: GitToolOptions,
-): TypeBoxAgentTool<typeof mainGitTypeBoxSchema> {
+/** Create the wrapped Git AgentTool. */
+export function createMainGitTool(cwd: string, options?: GitToolOptions): TypeBoxAgentTool<typeof gitTypeBoxSchema> {
 	return wrapToolDefinition(createMainGitToolDefinition(cwd, options));
-}
-
-/** Create the subagent 9-action read-only Git tool definition (write actions are physically absent from schema). */
-export function createSubagentGitToolDefinition(
-	cwd: string,
-	options?: GitToolOptions,
-): ToolDefinition<typeof readonlyGitTypeBoxSchema, GitToolDetails> {
-	const actor = options?.actor ?? { kind: "subagent" as const, subagentId: "subagent", roleLabel: "subagent" };
-	return {
-		name: "git",
-		label: "git (read-only)",
-		description:
-			"Execute read-only Git operations (status, diff, log, show, branch_list, tag_list, remote_list, blame, conflicts). Write operations are not available.",
-		promptSnippet: "Run read-only Git queries (status, diff, log, show, branches, tags, remotes, blame, conflicts)",
-		parameters: readonlyGitTypeBoxSchema,
-		defaultActive: true,
-		executionMode: "sequential",
-		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			return await runGitTool(cwd, params, signal, ctx, options, actor);
-		},
-		...createGitRenderers<typeof readonlyGitTypeBoxSchema>(),
-	};
-}
-
-/** Create the wrapped subagent read-only Git AgentTool. */
-export function createSubagentGitTool(
-	cwd: string,
-	options?: GitToolOptions,
-): TypeBoxAgentTool<typeof readonlyGitTypeBoxSchema> {
-	return wrapToolDefinition(createSubagentGitToolDefinition(cwd, options));
 }

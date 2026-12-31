@@ -1,23 +1,19 @@
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { withFileMutationQueue } from "../src/file-mutation-queue.ts";
 import {
 	buildSafeGitEnv,
 	executeGitAction,
-	GIT_MAIN_ACTIONS,
-	GIT_READONLY_ACTIONS,
-	GIT_WRITE_ACTIONS,
+	GIT_ACTIONS,
 	type GitExecutionContext,
 	type GitToolInput,
 	type GitWorkspaceMutationInfo,
-	isSingleAgentGatedGitWrite,
+	isHighRiskGitAction,
 	redactGitCredentials,
 	validateGitRemoteUrl,
 } from "../src/git-ops.ts";
-import type { ApprovalRequest } from "../src/host.ts";
-import { createIsolatedGitEnv, createTempGitRepo, type TempGitRepo, testExecProcess } from "./helpers/git-fixture.ts";
+import { createTempGitRepo, type TempGitRepo, testExecProcess } from "./helpers/git-fixture.ts";
 import { type LocalGitHttpServer, startLocalGitHttpServer } from "./helpers/git-http-server.ts";
 
 const repos: TempGitRepo[] = [];
@@ -43,124 +39,107 @@ function makeCtx(repo: TempGitRepo, overrides?: Partial<GitExecutionContext>): G
 	};
 }
 
-describe("git-ops validation, sanitization, redaction, and 37 actions", () => {
-	it("defines exactly 9 readonly + 28 write = 37 main actions", () => {
-		expect(GIT_READONLY_ACTIONS).toHaveLength(9);
-		expect(GIT_WRITE_ACTIONS).toHaveLength(28);
-		expect(GIT_MAIN_ACTIONS).toHaveLength(37);
+describe("slim 8-action git-ops validation, sanitization, redaction, conflicts, and locks", () => {
+	it("exposes exactly the 8 core mutation actions", () => {
+		expect(GIT_ACTIONS).toEqual(["commit", "switch", "pull", "push", "merge", "rebase", "resolve", "restore"]);
 	});
 
-	it("validates remote URLs strictly against whitelist and blocks injection vectors", () => {
+	it("validates remote URLs strictly (allows standard protocols & SCP SSH, blocks injection/file/ext)", () => {
 		expect(validateGitRemoteUrl("https://github.com/org/repo.git").ok).toBe(true);
 		expect(validateGitRemoteUrl("http://127.0.0.1:8080/repo.git").ok).toBe(true);
 		expect(validateGitRemoteUrl("ssh://git@github.com/org/repo.git").ok).toBe(true);
-		expect(validateGitRemoteUrl("git://example.com/org/repo.git").ok).toBe(true);
+		expect(validateGitRemoteUrl("git://example.com/repo.git").ok).toBe(true);
 		expect(validateGitRemoteUrl("git@github.com:org/repo.git").ok).toBe(true);
 
 		for (const bad of [
 			"",
+			"   ",
 			"-u",
 			"--upload-pack=sh",
 			"ext::sh -c id",
-			"fd::17",
 			"file:///etc/passwd",
-			"FILE:///C:/Windows/System32",
-			"https://github.com/org/../secret.git",
-			"git@-evil:org/repo.git",
-			"git@host://abs/path.git",
-			"https://example.com/repo with space.git",
+			"fd::1",
+			"custom::http://example.com/a.git",
+			"https://example.com/a/../b.git",
+			"git@github.com://bad",
+			"git@github.com:../escape.git",
+			"-user@github.com:org/repo.git",
+			"https://github.com/org/repo.git\ninjected",
 		]) {
-			expect(validateGitRemoteUrl(bad).ok, `expected rejection for ${bad}`).toBe(false);
+			expect(validateGitRemoteUrl(bad).ok, `expected "${bad}" to be rejected`).toBe(false);
 		}
 	});
 
-	it("sanitizes dangerous trace env vars, enforces BatchMode=yes, and differentiates GCM_INTERACTIVE", () => {
-		const headlessEnv = buildSafeGitEnv(
+	it("applies layered credential redaction without mutating PAT-like code literals in url_only mode", () => {
+		const codeLine = 'const token = "ghp_1234567890abcdefghijklmnop";\n// https://alice:secret123@example.com/a.git';
+		const urlOnly = redactGitCredentials(codeLine, "url_only");
+		expect(urlOnly).toContain("ghp_1234567890abcdefghijklmnop");
+		expect(urlOnly).toContain("https://***@example.com/a.git");
+		expect(urlOnly).not.toContain("secret123");
+
+		const full = redactGitCredentials(codeLine, "full");
+		expect(full).not.toContain("ghp_1234567890abcdefghijklmnop");
+		expect(full).not.toContain("secret123");
+		expect(full).toContain("***");
+	});
+
+	it("strips GIT_TRACE*/GIT_CURL_VERBOSE/GPG_TTY and injects BatchMode=yes & GIT_ALLOW_PROTOCOL", () => {
+		const env = buildSafeGitEnv(
 			{
 				PATH: process.env.PATH,
 				GIT_TRACE: "1",
-				GIT_TRACE2_EVENT: "/tmp/t",
+				GIT_TRACE_PACKET: "1",
 				GIT_TRACE_CURL: "1",
 				GIT_CURL_VERBOSE: "1",
 				GPG_TTY: "/dev/pts/1",
-				GIT_SSH_COMMAND: "ssh -i ~/.ssh/custom",
+				GIT_SSH_COMMAND: "ssh -i /tmp/id_ed25519",
 			},
 			{ hasUI: false },
 		);
-		expect(headlessEnv.GIT_TRACE).toBeUndefined();
-		expect(headlessEnv.GIT_TRACE2_EVENT).toBeUndefined();
-		expect(headlessEnv.GIT_TRACE_CURL).toBeUndefined();
-		expect(headlessEnv.GIT_CURL_VERBOSE).toBeUndefined();
-		expect(headlessEnv.GPG_TTY).toBeUndefined();
-		expect(headlessEnv.GIT_TERMINAL_PROMPT).toBe("0");
-		expect(headlessEnv.GIT_ALLOW_PROTOCOL).toBe("https:http:ssh:git");
-		expect(headlessEnv.GIT_SSH_COMMAND).toBe("ssh -i ~/.ssh/custom -o BatchMode=yes");
-		expect(headlessEnv.GCM_INTERACTIVE).toBe("never");
 
-		const desktopEnv = buildSafeGitEnv({ PATH: process.env.PATH }, { hasUI: true });
+		expect(env.GIT_TRACE).toBeUndefined();
+		expect(env.GIT_TRACE_PACKET).toBeUndefined();
+		expect(env.GIT_TRACE_CURL).toBeUndefined();
+		expect(env.GIT_CURL_VERBOSE).toBeUndefined();
+		expect(env.GPG_TTY).toBeUndefined();
+		expect(env.GIT_TERMINAL_PROMPT).toBe("0");
+		expect(env.GIT_ALLOW_PROTOCOL).toBe("https:http:ssh:git");
+		expect(env.GIT_SSH_COMMAND).toContain("BatchMode=yes");
+		expect(env.GCM_INTERACTIVE).toBe("never");
+
+		const desktopEnv = buildSafeGitEnv({ PATH: process.env.PATH, DISPLAY: ":0" }, { hasUI: true });
 		expect(desktopEnv.GCM_INTERACTIVE).toBeUndefined();
-
-		const sshHeadlessEnv = buildSafeGitEnv({ PATH: process.env.PATH, SSH_CONNECTION: "1 2 3 4" }, { hasUI: true });
-		expect(sshHeadlessEnv.GCM_INTERACTIVE).toBe("never");
 	});
 
-	it("applies layered redaction without corrupting PAT literals in diff/show/blame stdout", async () => {
+	it("blocks refspec (+main, :main), raw-URL remote, flag injection, path escape, and unknown/subagent writes", async () => {
 		const repo = await createTempGitRepo();
 		repos.push(repo);
-		const fakePat = "ghp_1234567890abcdef1234567890abcdef";
-		await repo.writeRepoFile("src/sample.ts", `export const exampleToken = "${fakePat}";\n`);
-		await repo.runGit(["add", "src/sample.ts"]);
-		await repo.runGit(["commit", "-m", "add sample"]);
-		await repo.runGit(["remote", "add", "origin", `https://alice:${fakePat}@example.com/org/repo.git`]);
-
-		const ctx = makeCtx(repo);
-		const remoteList = await executeGitAction({ action: "remote_list" }, ctx);
-		expect(remoteList.ok).toBe(true);
-		expect(remoteList.text).toContain("https://***@example.com/org/repo.git");
-		expect(remoteList.text).not.toContain(fakePat);
-
-		// diff, show, blame stdout preserve source code literal PATs while redacting URL creds.
-		const showRes = await executeGitAction({ action: "show", ref: "HEAD" }, ctx);
-		expect(showRes.ok).toBe(true);
-		expect(showRes.text).toContain(fakePat);
-
-		const blameRes = await executeGitAction(
-			{ action: "blame", file: "src/sample.ts", startLine: 1, endLine: 1 },
-			ctx,
-		);
-		expect(blameRes.ok).toBe(true);
-		expect(blameRes.text).toContain(fakePat);
-
-		expect(redactGitCredentials(`err https://u:p@host/r ${fakePat}`, "full")).toBe("err https://***@host/r ***");
-	});
-
-	it("blocks refspec injection (+main, :main, fetch refspec) and bare URL/path remote names", async () => {
-		const repo = await createTempGitRepo();
-		repos.push(repo);
-		await repo.runGit(["remote", "add", "origin", "https://example.com/org/repo.git"]);
+		await repo.runGit(["remote", "add", "origin", "https://example.com/repo.git"]);
 		const ctx = makeCtx(repo);
 
-		const forcePush = await executeGitAction({ action: "push", remote: "origin", branch: "+main" }, ctx);
-		expect(forcePush.ok).toBe(false);
-		expect(forcePush.text).toMatch(/forbidden|Invalid branch/i);
-
-		const deleteRemoteBranch = await executeGitAction({ action: "push", remote: "origin", branch: ":main" }, ctx);
-		expect(deleteRemoteBranch.ok).toBe(false);
-
-		const bareUrlRemote = await executeGitAction(
-			{ action: "push", remote: "https://evil.example/x.git", branch: "main" },
-			ctx,
+		expect((await executeGitAction({ action: "push", remote: "origin", branch: "+main" }, ctx)).ok).toBe(false);
+		expect((await executeGitAction({ action: "push", remote: "origin", branch: ":main" }, ctx)).ok).toBe(false);
+		expect((await executeGitAction({ action: "push", remote: "origin", branch: "--delete" }, ctx)).ok).toBe(false);
+		expect(
+			(await executeGitAction({ action: "push", remote: "https://evil.example/x.git", branch: "main" }, ctx)).ok,
+		).toBe(false);
+		expect((await executeGitAction({ action: "switch", branch: "+bad", create: true }, ctx)).ok).toBe(false);
+		expect((await executeGitAction({ action: "commit", files: ["."], message: "nope" }, ctx)).ok).toBe(false);
+		expect((await executeGitAction({ action: "restore", files: ["."], staged: false }, ctx)).ok).toBe(false);
+		expect((await executeGitAction({ action: "restore", files: [".git/HEAD"] }, ctx)).ok).toBe(false);
+		expect((await executeGitAction({ action: "commit", files: ["../outside.ts"], message: "nope" }, ctx)).ok).toBe(
+			false,
 		);
-		expect(bareUrlRemote.ok).toBe(false);
-
-		const localPathRemote = await executeGitAction({ action: "pull", remote: "../other" }, ctx);
-		expect(localPathRemote.ok).toBe(false);
-
-		const fetchWildcardRefspec = await executeGitAction(
-			{ action: "fetch", remote: "origin", ref: "+refs/heads/*:refs/heads/*" },
-			ctx,
-		);
-		expect(fetchWildcardRefspec.ok).toBe(false);
+		expect((await executeGitAction({ action: "switch", branch: "main", repoPath: ".." }, ctx)).ok).toBe(false);
+		expect((await executeGitAction({ action: "reset" as GitToolInput["action"] }, ctx)).ok).toBe(false);
+		expect(
+			(
+				await executeGitAction(
+					{ action: "switch", branch: "main" },
+					makeCtx(repo, { actor: { kind: "subagent", subagentId: "s1", roleLabel: "worker" } }),
+				)
+			).ok,
+		).toBe(false);
 	});
 
 	it("enforces GIT_ALLOW_PROTOCOL against insteadOf file:// redirects", async () => {
@@ -173,12 +152,12 @@ describe("git-ops validation, sanitization, redaction, and 37 actions", () => {
 		await repo.runGit(["remote", "add", "origin", "https://redirect.example/repo.git"]);
 
 		// Layer 1: effective remote URL resolved by `git remote get-url` is rejected by validateGitRemoteUrl.
-		const res = await executeGitAction({ action: "fetch", remote: "origin" }, makeCtx(repo));
+		const res = await executeGitAction({ action: "pull", remote: "origin", branch: "main" }, makeCtx(repo));
 		expect(res.ok).toBe(false);
 		expect(res.text).toMatch(/file:\/\/ URLs are forbidden|transport 'file' not allowed|protocol/i);
 
 		// Layer 2: sanitized env enforces GIT_ALLOW_PROTOCOL directly at git transport level.
-		const sanitized = buildSafeGitEnv(repo.gitEnv, { hasUI: false });
+		const sanitized = buildSafeGitEnv(repo.env, { hasUI: false });
 		expect(sanitized.GIT_ALLOW_PROTOCOL).toBe("https:http:ssh:git");
 		const rawFetch = await testExecProcess("git", ["fetch", "origin"], repo.repoDir, {
 			env: sanitized,
@@ -187,271 +166,170 @@ describe("git-ops validation, sanitization, redaction, and 37 actions", () => {
 		expect(rawFetch.stderr).toMatch(/transport 'file' not allowed|protocol/i);
 	});
 
-	it("enforces cwd dual-boundary and subagent monorepo subtree scoping + external_read gating", async () => {
+	it("handles commit (explicit files, hook subtree lock upgrade, onWorkspaceMutated inside lock) and restore", async () => {
 		const repo = await createTempGitRepo();
 		repos.push(repo);
-		await repo.writeRepoFile("pkg-a/a.ts", "export const a = 1;\n");
-		await repo.writeRepoFile("pkg-b/secret.ts", "export const secret = 42;\n");
-		await repo.runGit(["add", "pkg-a/a.ts", "pkg-b/secret.ts"]);
-		await repo.runGit(["commit", "-m", "add packages"]);
+		const mutations: GitWorkspaceMutationInfo[] = [];
 
-		await repo.writeRepoFile("pkg-a/a.ts", "export const a = 2;\n");
-		await repo.writeRepoFile("pkg-b/secret.ts", "export const secret = 99;\n");
-
-		const subCwd = join(repo.repoDir, "pkg-a");
-		const approvals: ApprovalRequest[] = [];
-		const subCtx = makeCtx(repo, {
-			cwd: subCwd,
-			actor: { kind: "subagent", subagentId: "sub-1", roleLabel: "worker" },
-			hasUI: true,
-			requestApproval: async (req) => {
-				approvals.push(req);
-				return { kind: "reject" };
-			},
-		});
-
-		// Path escaping subagent cwd is rejected.
-		const escapeDiff = await executeGitAction({ action: "diff", files: ["../pkg-b/secret.ts"] }, subCtx);
-		expect(escapeDiff.ok).toBe(false);
-		expect(escapeDiff.text).toMatch(/outside cwd/i);
-
-		// Auto-scoped status/diff/show only show pkg-a, never pkg-b.
-		const status = await executeGitAction({ action: "status" }, subCtx);
-		expect(status.ok).toBe(true);
-		expect(status.text).toContain("pkg-a/a.ts");
-		expect(status.text).not.toContain("pkg-b/secret.ts");
-
-		const diff = await executeGitAction({ action: "diff" }, subCtx);
-		expect(diff.ok).toBe(true);
-		expect(diff.text).toContain("pkg-a/a.ts");
-		expect(diff.text).not.toContain("pkg-b/secret.ts");
-
-		const showCommit = await executeGitAction({ action: "show", ref: "HEAD" }, subCtx);
-		expect(showCommit.ok).toBe(true);
-		expect(showCommit.text).toContain("pkg-a/a.ts");
-		expect(showCommit.text).not.toContain("pkg-b/secret.ts");
-
-		// show HEAD:pkg-b/secret.ts triggers external_read approval!
-		const showOutside = await executeGitAction({ action: "show", ref: "HEAD:pkg-b/secret.ts" }, subCtx);
-		expect(showOutside.ok).toBe(false);
-		expect(showOutside.rejectedByUser).toBe(true);
-		expect(approvals).toHaveLength(1);
-		expect(approvals[0]!.operation.kind).toBe("external_read");
-	});
-
-	it("handles init, branch, tag, stage_and_commit (empty check, hook subtree lock upgrade), restore, and worktree", async () => {
-		const tempRoot = await mkdtemp(join(tmpdir(), "pi-collab-init-"));
-		extraDirs.push(tempRoot);
-		const env = await createIsolatedGitEnv(tempRoot);
-
-		const initCtx: GitExecutionContext = {
-			sessionId: "s",
-			cwd: tempRoot,
-			actor: { kind: "main" },
-			isCollabActive: false,
-			hasUI: false,
-			execProcess: testExecProcess,
-			baseEnv: env,
-		};
-
-		const initRes = await executeGitAction({ action: "init", targetDir: "proj", initialBranch: "main" }, initCtx);
-		expect(initRes.ok).toBe(true);
-		const projDir = join(tempRoot, "proj");
-		const ctx: GitExecutionContext = { ...initCtx, cwd: projDir };
-
-		// Second init on same repo root fails.
-		const reInit = await executeGitAction({ action: "init" }, ctx);
-		expect(reInit.ok).toBe(false);
-
-		// Empty commit rejected without prompting.
-		await writeFile(join(projDir, "a.txt"), "hello\n", "utf8");
-		const commitA = await executeGitAction({ action: "stage_and_commit", files: ["a.txt"], message: "add a" }, ctx);
-		expect(commitA.ok).toBe(true);
-
-		let promptedOnEmpty = false;
-		const emptyCommit = await executeGitAction(
-			{ action: "stage_and_commit", files: ["a.txt"], message: "no changes" },
-			{
-				...ctx,
+		// Empty changes fail fast before prompting.
+		let prompted = false;
+		const emptyRes = await executeGitAction(
+			{ action: "commit", files: ["README.md"], message: "nothing" },
+			makeCtx(repo, {
 				isCollabActive: true,
 				hasUI: true,
 				requestApproval: async () => {
-					promptedOnEmpty = true;
+					prompted = true;
 					return { kind: "allow_target" };
 				},
-			},
+			}),
 		);
-		expect(emptyCommit.ok).toBe(false);
-		expect(promptedOnEmpty).toBe(false);
+		expect(emptyRes.ok).toBe(false);
+		expect(emptyRes.text).toMatch(/No changes to commit/i);
+		expect(prompted).toBe(false);
 
-		// Branch create, switch, list, delete (-d / -D / refuse current).
-		expect((await executeGitAction({ action: "branch_create", name: "feat", switch: true }, ctx)).ok).toBe(true);
-		expect((await executeGitAction({ action: "branch_delete", name: "feat" }, ctx)).ok).toBe(false);
-		await writeFile(join(projDir, "feat.txt"), "unmerged\n", "utf8");
-		expect(
-			(await executeGitAction({ action: "stage_and_commit", files: ["feat.txt"], message: "feat" }, ctx)).ok,
-		).toBe(true);
-		expect((await executeGitAction({ action: "switch", branch: "main" }, ctx)).ok).toBe(true);
-		// -d fails on unmerged branch, -D succeeds.
-		expect((await executeGitAction({ action: "branch_delete", name: "feat", force: false }, ctx)).ok).toBe(false);
-		expect((await executeGitAction({ action: "branch_delete", name: "feat", force: true }, ctx)).ok).toBe(true);
-
-		// Tag create (lightweight & annotated), list, no force overwrite, delete.
-		expect((await executeGitAction({ action: "tag_create", name: "v0.1.0" }, ctx)).ok).toBe(true);
-		expect((await executeGitAction({ action: "tag_create", name: "v0.1.0" }, ctx)).ok).toBe(false);
-		expect((await executeGitAction({ action: "tag_create", name: "v0.2.0", message: "release 0.2" }, ctx)).ok).toBe(
-			true,
+		// Commit without hook uses exact locks.
+		await repo.writeRepoFile("a.txt", "v1\n");
+		const normalCommit = await executeGitAction(
+			{ action: "commit", files: ["a.txt"], message: "add a.txt" },
+			makeCtx(repo, { onWorkspaceMutated: (info) => void mutations.push(info) }),
 		);
-		const tags = await executeGitAction({ action: "tag_list", pattern: "v0.*" }, ctx);
-		expect(tags.ok).toBe(true);
-		expect(tags.text).toContain("v0.2.0");
-		expect((await executeGitAction({ action: "tag_delete", name: "v0.1.0" }, ctx)).ok).toBe(true);
+		expect(normalCommit.ok).toBe(true);
+		expect(normalCommit.data?.upgradedToSubtreeLock).toBe(false);
+		expect(mutations.at(-1)?.scope).toBe("exact");
 
-		// Restore working tree & --staged.
-		await writeFile(join(projDir, "a.txt"), "modified\n", "utf8");
-		const mutations: GitWorkspaceMutationInfo[] = [];
-		const restoreRes = await executeGitAction(
-			{ action: "restore", files: ["a.txt"] },
-			{
-				...ctx,
-				onWorkspaceMutated: (info) => {
-					mutations.push(info);
-				},
-			},
-		);
-		expect(restoreRes.ok).toBe(true);
-		expect(mutations).toHaveLength(1);
-		expect(mutations[0]!.action).toBe("restore");
+		// Install executable pre-commit hook -> upgrades to subtree lock and invokes onWorkspaceMutated BEFORE lock release.
+		const hookPath = join(repo.repoDir, ".git", "hooks", "pre-commit");
+		await writeFile(hookPath, "#!/bin/sh\nexit 0\n", "utf8");
+		await chmod(hookPath, 0o755);
 
-		// Pre-commit hook upgrades stage_and_commit to whole-repo subtree lock and calls onWorkspaceMutated before unlock.
-		const hookPath = join(projDir, ".git", "hooks", "pre-commit");
-		await writeFile(hookPath, "#!/bin/sh\nexit 0\n", { encoding: "utf8", mode: 0o755 });
-		if (process.platform !== "win32") {
-			await chmod(hookPath, 0o755);
-		}
-		await writeFile(join(projDir, "a.txt"), "hooked\n", "utf8");
-		let lockHeldDuringMutationCallback = false;
+		await repo.writeRepoFile("a.txt", "v2\n");
+		let lockHeldDuringCallback = false;
 		const hookCommit = await executeGitAction(
-			{ action: "stage_and_commit", files: ["a.txt"], message: "with hook" },
-			{
-				...ctx,
+			{ action: "commit", files: ["a.txt"], message: "update with hook" },
+			makeCtx(repo, {
 				onWorkspaceMutated: async (info) => {
-					expect(info.scope).toBe("subtree");
-					// A competing exact lock on another file in the repo MUST block while subtree lock is held!
-					let siblingEntered = false;
-					const siblingLock = withFileMutationQueue(join(projDir, "other.txt"), async () => {
-						siblingEntered = true;
-					});
-					await new Promise((r) => setTimeout(r, 25));
-					lockHeldDuringMutationCallback = !siblingEntered;
-					void siblingLock;
+					mutations.push(info);
+					const probe = await Promise.race([
+						withFileMutationQueue(join(repo.repoDir, "a.txt"), async () => "free", { mode: "exact" }),
+						new Promise<string>((r) => setTimeout(() => r("held"), 40)),
+					]);
+					lockHeldDuringCallback = probe === "held";
 				},
-			},
+			}),
 		);
 		expect(hookCommit.ok).toBe(true);
 		expect(hookCommit.data?.upgradedToSubtreeLock).toBe(true);
-		expect(lockHeldDuringMutationCallback).toBe(true);
+		expect(mutations.at(-1)?.scope).toBe("subtree");
+		expect(lockHeldDuringCallback).toBe(true);
+
+		// Restore: staged (--staged) vs unstaged working tree discard.
+		await repo.writeRepoFile("a.txt", "v3-dirty\n");
+		await repo.runGit(["add", "a.txt"]);
+		const unstageRes = await executeGitAction({ action: "restore", files: ["a.txt"], staged: true }, makeCtx(repo));
+		expect(unstageRes.ok).toBe(true);
+		expect(await readFile(join(repo.repoDir, "a.txt"), "utf8")).toBe("v3-dirty\n");
+
+		const discardRes = await executeGitAction({ action: "restore", files: ["a.txt"] }, makeCtx(repo));
+		expect(discardRes.ok).toBe(true);
+		expect(await readFile(join(repo.repoDir, "a.txt"), "utf8")).toBe("v2\n");
 	});
 
-	it("handles text, modify/delete (UD/DU), and binary conflicts with mark_resolved and merge/rebase/cherry_pick/revert flows", async () => {
+	it("handles switch (create & switch), text merge conflict, rebase conflict/abort, UD modify-delete & binary resolve", async () => {
+		// 1. Text merge conflict: merge(start) -> resolve(stage) marker guard -> merge(continue)
 		const repo = await createTempGitRepo();
 		repos.push(repo);
 		const ctx = makeCtx(repo);
 
-		// Base commit with text, delete-target, and binary file.
-		await repo.writeRepoFile("text.txt", "line1\nbase\nline3\n");
-		await repo.writeRepoFile("moddel.txt", "original\n");
-		await repo.writeRepoFile("bin.dat", Buffer.from([0x00, 0x01, 0x02, 0x03]));
-		await repo.runGit(["add", "-A"]);
-		await repo.runGit(["commit", "-m", "base files"]);
+		await repo.writeRepoFile("conflict.txt", "line1\nbase\nline3\n");
+		await executeGitAction({ action: "commit", files: ["conflict.txt"], message: "base" }, ctx);
 
-		// Feature branch modifies all three.
-		await repo.runGit(["switch", "-c", "side"]);
-		await repo.writeRepoFile("text.txt", "line1\nside-change\nline3\n");
-		await repo.runGit(["rm", "moddel.txt"]);
-		await repo.writeRepoFile("bin.dat", Buffer.from([0x00, 0xaa, 0xbb, 0xcc]));
-		await repo.runGit(["add", "-A"]);
-		await repo.runGit(["commit", "-m", "side changes"]);
+		expect((await executeGitAction({ action: "switch", branch: "feat", create: true }, ctx)).ok).toBe(true);
+		await repo.writeRepoFile("conflict.txt", "line1\nfeat-side\nline3\n");
+		await executeGitAction({ action: "commit", files: ["conflict.txt"], message: "feat" }, ctx);
 
-		// Main branch modifies all three differently (moddel modified -> UD conflict).
-		await repo.runGit(["switch", "main"]);
-		await repo.writeRepoFile("text.txt", "line1\nmain-change\nline3\n");
-		await repo.writeRepoFile("moddel.txt", "main-kept-and-edited\n");
-		await repo.writeRepoFile("bin.dat", Buffer.from([0x00, 0x10, 0x20, 0x30]));
-		await repo.runGit(["add", "-A"]);
-		await repo.runGit(["commit", "-m", "main changes"]);
+		expect((await executeGitAction({ action: "switch", branch: "main" }, ctx)).ok).toBe(true);
+		await repo.writeRepoFile("conflict.txt", "line1\nmain-side\nline3\n");
+		await executeGitAction({ action: "commit", files: ["conflict.txt"], message: "main" }, ctx);
 
-		// Merge produces all 3 conflict kinds.
-		const mergeRes = await executeGitAction({ action: "merge", ref: "side" }, ctx);
+		const mergeRes = await executeGitAction({ action: "merge", ref: "feat" }, ctx);
 		expect(mergeRes.ok).toBe(false);
-		expect(mergeRes.conflicts).toBeDefined();
+		expect(mergeRes.conflicts).toHaveLength(1);
+		expect(mergeRes.conflicts?.[0]?.conflictKind).toBe("text");
+		expect(mergeRes.conflicts?.[0]?.blocks.length).toBeGreaterThan(0);
 
-		const conflictsRes = await executeGitAction({ action: "conflicts" }, ctx);
-		expect(conflictsRes.ok).toBe(true);
-		const byFile = new Map(conflictsRes.conflicts!.map((c) => [c.file, c]));
-		expect(byFile.get("text.txt")?.conflictKind).toBe("text");
-		expect(byFile.get("text.txt")!.blocks.length).toBe(1);
-		expect(byFile.get("moddel.txt")?.conflictKind).toBe("modify_delete");
-		expect(byFile.get("bin.dat")?.conflictKind).toBe("binary");
-
-		// mark_resolved("stage") rejects while conflict markers remain.
-		const rejectMarkers = await executeGitAction(
-			{ action: "mark_resolved", files: ["text.txt"], resolution: "stage" },
+		const badResolve = await executeGitAction(
+			{ action: "resolve", files: ["conflict.txt"], resolution: "stage" },
 			ctx,
 		);
-		expect(rejectMarkers.ok).toBe(false);
-		expect(rejectMarkers.text).toMatch(/conflict marker/i);
+		expect(badResolve.ok).toBe(false);
+		expect(badResolve.text).toMatch(/conflict marker/i);
 
-		// Resolve text manually, binary with --theirs, moddel with remove.
-		await repo.writeRepoFile("text.txt", "line1\nmerged\nline3\n");
+		const badContinue = await executeGitAction({ action: "merge", step: "continue" }, ctx);
+		expect(badContinue.ok).toBe(false);
+
+		await repo.writeRepoFile("conflict.txt", "line1\nresolved\nline3\n");
 		expect(
-			(await executeGitAction({ action: "mark_resolved", files: ["text.txt"], resolution: "stage" }, ctx)).ok,
+			(await executeGitAction({ action: "resolve", files: ["conflict.txt"], resolution: "stage" }, ctx)).ok,
 		).toBe(true);
-		expect(
-			(await executeGitAction({ action: "mark_resolved", files: ["bin.dat"], resolution: "theirs" }, ctx)).ok,
-		).toBe(true);
-		expect(
-			(await executeGitAction({ action: "mark_resolved", files: ["moddel.txt"], resolution: "remove" }, ctx)).ok,
-		).toBe(true);
+		expect((await executeGitAction({ action: "merge", step: "continue" }, ctx)).ok).toBe(true);
 
-		// merge_continue succeeds cleanly!
-		const contRes = await executeGitAction({ action: "merge_continue" }, ctx);
-		expect(contRes.ok).toBe(true);
+		// 2. Rebase conflict + abort
+		const rebRepo = await createTempGitRepo();
+		repos.push(rebRepo);
+		const rebCtx = makeCtx(rebRepo);
+		await rebRepo.writeRepoFile("r.txt", "base\n");
+		await executeGitAction({ action: "commit", files: ["r.txt"], message: "base" }, rebCtx);
+		await executeGitAction({ action: "switch", branch: "topic", create: true }, rebCtx);
+		await rebRepo.writeRepoFile("r.txt", "topic\n");
+		await executeGitAction({ action: "commit", files: ["r.txt"], message: "topic" }, rebCtx);
+		await executeGitAction({ action: "switch", branch: "main" }, rebCtx);
+		await rebRepo.writeRepoFile("r.txt", "main\n");
+		await executeGitAction({ action: "commit", files: ["r.txt"], message: "main" }, rebCtx);
+		await executeGitAction({ action: "switch", branch: "topic" }, rebCtx);
 
-		// Test cherry_pick + revert + abort paths.
-		await repo.runGit(["switch", "-c", "pick-src"]);
-		await repo.writeRepoFile("pick.txt", "picked\n");
-		await repo.runGit(["add", "pick.txt"]);
-		await repo.runGit(["commit", "-m", "pickable"]);
-		const pickSha = (await repo.runGit(["rev-parse", "HEAD"])).stdout.trim();
-		await repo.runGit(["switch", "main"]);
+		const rebStart = await executeGitAction({ action: "rebase", onto: "main" }, rebCtx);
+		expect(rebStart.ok).toBe(false);
+		expect(rebStart.conflicts?.[0]?.conflictKind).toBe("text");
+		expect((await executeGitAction({ action: "rebase", step: "abort" }, rebCtx)).ok).toBe(true);
 
-		expect((await executeGitAction({ action: "cherry_pick", refs: [pickSha] }, ctx)).ok).toBe(true);
-		const headSha = (await repo.runGit(["rev-parse", "HEAD"])).stdout.trim();
-		expect((await executeGitAction({ action: "revert", ref: headSha }, ctx)).ok).toBe(true);
+		// 3. UD modify/delete conflict + binary conflict
+		const binRepo = await createTempGitRepo();
+		repos.push(binRepo);
+		const binCtx = makeCtx(binRepo);
+		await binRepo.writeRepoFile("doc.txt", "original\n");
+		await writeFile(join(binRepo.repoDir, "img.bin"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+		await executeGitAction({ action: "commit", files: ["doc.txt", "img.bin"], message: "add files" }, binCtx);
 
-		// Test merge_abort on a conflicting merge.
-		await repo.runGit(["switch", "-c", "conflict-a"]);
-		await repo.writeRepoFile("x.txt", "from-a\n");
-		await repo.runGit(["add", "x.txt"]);
-		await repo.runGit(["commit", "-m", "a"]);
-		await repo.runGit(["switch", "main"]);
-		await repo.writeRepoFile("x.txt", "from-main\n");
-		await repo.runGit(["add", "x.txt"]);
-		await repo.runGit(["commit", "-m", "main-x"]);
+		await executeGitAction({ action: "switch", branch: "side", create: true }, binCtx);
+		await binRepo.runGit(["rm", "doc.txt"]);
+		await writeFile(join(binRepo.repoDir, "img.bin"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x02]));
+		await binRepo.runGit(["add", "-A"]);
+		await binRepo.runGit(["commit", "-m", "delete doc & change bin"]);
 
-		const mergeConflict = await executeGitAction({ action: "merge", ref: "conflict-a" }, ctx);
-		expect(mergeConflict.ok).toBe(false);
-		expect((await executeGitAction({ action: "merge_abort" }, ctx)).ok).toBe(true);
+		await executeGitAction({ action: "switch", branch: "main" }, binCtx);
+		await binRepo.writeRepoFile("doc.txt", "modified on main\n");
+		await writeFile(join(binRepo.repoDir, "img.bin"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x03]));
+		await executeGitAction({ action: "commit", files: ["doc.txt", "img.bin"], message: "modify both" }, binCtx);
 
-		// Test rebase conflict + rebase_abort.
-		await repo.runGit(["switch", "conflict-a"]);
-		const rebaseConflict = await executeGitAction({ action: "rebase", onto: "main" }, ctx);
-		expect(rebaseConflict.ok).toBe(false);
-		expect((await executeGitAction({ action: "rebase_abort" }, ctx)).ok).toBe(true);
+		const binMerge = await executeGitAction({ action: "merge", ref: "side" }, binCtx);
+		expect(binMerge.ok).toBe(false);
+		const byFile = new Map((binMerge.conflicts ?? []).map((c) => [c.file, c]));
+		expect(byFile.get("doc.txt")?.conflictKind).toBe("modify_delete");
+		expect(byFile.get("img.bin")?.conflictKind).toBe("binary");
+
+		expect((await executeGitAction({ action: "resolve", files: ["doc.txt"], resolution: "remove" }, binCtx)).ok).toBe(
+			true,
+		);
+		expect((await executeGitAction({ action: "resolve", files: ["img.bin"], resolution: "theirs" }, binCtx)).ok).toBe(
+			true,
+		);
+		const resolvedBin = await readFile(join(binRepo.repoDir, "img.bin"));
+		expect(resolvedBin[5]).toBe(0x02);
+		expect((await executeGitAction({ action: "merge", step: "continue" }, binCtx)).ok).toBe(true);
 	});
 
-	it("supports clone, remote_add/set_url/remove, fetch, pull, and push against a local git http-backend", async () => {
+	it("supports push and pull against a local git http-backend", async () => {
 		const bare = await createTempGitRepo({ bare: true });
 		repos.push(bare);
 		const server = await startLocalGitHttpServer({
@@ -464,83 +342,68 @@ describe("git-ops validation, sanitization, redaction, and 37 actions", () => {
 
 		const workA = await createTempGitRepo();
 		repos.push(workA);
+		await workA.runGit(["remote", "add", "origin", server.url]);
 		const ctxA = makeCtx(workA);
 
-		expect((await executeGitAction({ action: "remote_add", name: "origin", url: server.url }, ctxA)).ok).toBe(true);
 		expect(
 			(await executeGitAction({ action: "push", remote: "origin", branch: "main", setUpstream: true }, ctxA)).ok,
 		).toBe(true);
 
-		const cloneRoot = await mkdtemp(join(tmpdir(), "pi-collab-clone-"));
-		extraDirs.push(cloneRoot);
-		const cloneEnv = await createIsolatedGitEnv(cloneRoot);
-		const cloneCtx: GitExecutionContext = {
-			sessionId: "clone-s",
-			cwd: cloneRoot,
-			actor: { kind: "main" },
-			isCollabActive: false,
-			hasUI: false,
-			execProcess: testExecProcess,
-			baseEnv: cloneEnv,
-		};
+		const workB = await createTempGitRepo();
+		repos.push(workB);
+		// Reset workB onto same history via raw clone-style remote pull from server
+		const workBDir = join(workB.tempRoot, "cloned");
+		await workB.runGit(["clone", server.url, workBDir]);
+		const ctxB: GitExecutionContext = { ...makeCtx(workB), cwd: workBDir };
 
-		const cloneRes = await executeGitAction(
-			{ action: "clone", url: server.url, targetDir: "cloned", branch: "main" },
-			cloneCtx,
-		);
-		expect(cloneRes.ok).toBe(true);
-
-		// Push another commit from workA, fetch & pull in cloned.
 		await workA.writeRepoFile("hello.txt", "world\n");
-		expect(
-			(await executeGitAction({ action: "stage_and_commit", files: ["hello.txt"], message: "add hello" }, ctxA)).ok,
-		).toBe(true);
+		expect((await executeGitAction({ action: "commit", files: ["hello.txt"], message: "add hello" }, ctxA)).ok).toBe(
+			true,
+		);
 		expect((await executeGitAction({ action: "push", remote: "origin", branch: "main" }, ctxA)).ok).toBe(true);
 
-		const clonedRepoCtx: GitExecutionContext = { ...cloneCtx, cwd: join(cloneRoot, "cloned") };
-		expect((await executeGitAction({ action: "fetch", remote: "origin", prune: true }, clonedRepoCtx)).ok).toBe(true);
 		expect(
-			(await executeGitAction({ action: "pull", remote: "origin", branch: "main", mode: "ff-only" }, clonedRepoCtx))
-				.ok,
+			(await executeGitAction({ action: "pull", remote: "origin", branch: "main", mode: "ff-only" }, ctxB)).ok,
 		).toBe(true);
-
-		expect(
-			(
-				await executeGitAction(
-					{ action: "remote_set_url", name: "origin", url: "https://example.com/new.git" },
-					clonedRepoCtx,
-				)
-			).ok,
-		).toBe(true);
-		expect((await executeGitAction({ action: "remote_remove", name: "origin" }, clonedRepoCtx)).ok).toBe(true);
+		expect(await readFile(join(workBDir, "hello.txt"), "utf8")).toBe("world\n");
 	});
 
-	it("correctly classifies the 8 single-agent gated high-risk write actions and enforces collab fail-closed", async () => {
-		const gatedCases: GitToolInput[] = [
+	it("blocks resolve(remove) on non-conflicted tracked files and enforces high-risk & collab fail-closed rules", async () => {
+		const highRiskCases: GitToolInput[] = [
 			{ action: "restore", files: ["a.txt"] },
-			{ action: "branch_delete", name: "feat", force: true },
-			{ action: "merge_abort" },
-			{ action: "rebase_abort" },
-			{ action: "cherry_pick_abort" },
-			{ action: "revert_abort" },
+			{ action: "resolve", files: ["a.txt"], resolution: "remove" },
+			{ action: "merge", step: "abort" },
+			{ action: "rebase", step: "abort" },
 			{ action: "push" },
-			{ action: "remote_set_url", name: "origin", url: "https://example.com/a.git" },
 		];
-		for (const input of gatedCases) {
-			expect(isSingleAgentGatedGitWrite(input), input.action).toBe(true);
+		for (const input of highRiskCases) {
+			expect(isHighRiskGitAction(input), `${input.action}:${input.step ?? input.resolution ?? ""}`).toBe(true);
 		}
-		expect(isSingleAgentGatedGitWrite({ action: "restore", files: ["a.txt"], staged: true })).toBe(false);
-		expect(isSingleAgentGatedGitWrite({ action: "branch_delete", name: "feat", force: false })).toBe(false);
-		expect(isSingleAgentGatedGitWrite({ action: "branch_create", name: "feat" })).toBe(false);
+		expect(isHighRiskGitAction({ action: "restore", files: ["a.txt"], staged: true })).toBe(false);
+		expect(isHighRiskGitAction({ action: "resolve", files: ["a.txt"], resolution: "stage" })).toBe(false);
+		expect(isHighRiskGitAction({ action: "commit", files: ["a.txt"], message: "m" })).toBe(false);
 
 		const repo = await createTempGitRepo();
 		repos.push(repo);
-		// Collab mode without UI fails closed on all write actions.
-		const failClosed = await executeGitAction(
-			{ action: "branch_create", name: "blocked" },
+		await repo.writeRepoFile("tracked.txt", "safe\n");
+		await repo.runGit(["add", "tracked.txt"]);
+		await repo.runGit(["commit", "-m", "add tracked"]);
+
+		// resolve(remove) MUST NEVER delete a non-conflicted tracked file.
+		const badRemove = await executeGitAction(
+			{ action: "resolve", files: ["tracked.txt"], resolution: "remove" },
+			makeCtx(repo),
+		);
+		expect(badRemove.ok).toBe(false);
+		expect(badRemove.text).toMatch(/not in an unmerged conflict state/i);
+		expect(await readFile(join(repo.repoDir, "tracked.txt"), "utf8")).toBe("safe\n");
+
+		// Collab mode without UI must fail-closed on all actions.
+		const collabNoUi = await executeGitAction(
+			{ action: "switch", branch: "no-ui", create: true },
 			makeCtx(repo, { isCollabActive: true, hasUI: false }),
 		);
-		expect(failClosed.ok).toBe(false);
-		expect(failClosed.text).toMatch(/approval/i);
+		expect(collabNoUi.ok).toBe(false);
+		expect(collabNoUi.text).toMatch(/requires interactive user approval/i);
 	});
 });

@@ -1,8 +1,8 @@
-// Safe atomic 37-action Git engine with anti-injection validation, layered redaction, dual-mode approvals, and zero-disk GIT_ASKPASS.
+// Safe atomic 8-action Git engine (commit, switch, pull, push, merge, rebase, resolve, restore) with lock ordering, conflict closure, and zero-disk GIT_ASKPASS.
 
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { chmod, lstat, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, join, relative, resolve, sep } from "node:path";
@@ -25,109 +25,30 @@ import type {
 	ProcessExecutor,
 } from "./host.ts";
 
-export const GIT_READONLY_ACTIONS = [
-	"status",
-	"diff",
-	"log",
-	"show",
-	"branch_list",
-	"tag_list",
-	"remote_list",
-	"blame",
-	"conflicts",
-] as const;
+export const GIT_ACTIONS = ["commit", "switch", "pull", "push", "merge", "rebase", "resolve", "restore"] as const;
 
-export const GIT_WRITE_ACTIONS = [
-	"init",
-	"clone",
-	"remote_add",
-	"remote_set_url",
-	"remote_remove",
-	"fetch",
-	"pull",
-	"push",
-	"branch_create",
-	"branch_delete",
-	"switch",
-	"tag_create",
-	"tag_delete",
-	"stage_and_commit",
-	"merge",
-	"merge_continue",
-	"merge_abort",
-	"rebase",
-	"rebase_continue",
-	"rebase_abort",
-	"cherry_pick",
-	"cherry_pick_continue",
-	"cherry_pick_abort",
-	"revert",
-	"revert_continue",
-	"revert_abort",
-	"mark_resolved",
-	"restore",
-] as const;
-
-export const GIT_MAIN_ACTIONS = [...GIT_READONLY_ACTIONS, ...GIT_WRITE_ACTIONS] as const;
-
-export type GitReadonlyAction = (typeof GIT_READONLY_ACTIONS)[number];
-export type GitWriteAction = (typeof GIT_WRITE_ACTIONS)[number];
-export type GitMainAction = (typeof GIT_MAIN_ACTIONS)[number];
+export type GitAction = (typeof GIT_ACTIONS)[number];
 
 export type GitAuthErrorKind = "auth_required_https" | "auth_required_ssh" | "ssh_host_untrusted" | "permission_denied";
 
 export interface GitToolInput {
-	readonly action: GitMainAction;
+	readonly action: GitAction;
 	readonly repoPath?: string;
-	readonly targetDir?: string;
-	readonly initialBranch?: string;
-	readonly url?: string;
-	readonly name?: string;
-	readonly remote?: string;
-	readonly ref?: string;
-	readonly refs?: readonly string[];
-	readonly onto?: string;
+	readonly files?: readonly string[];
+	readonly message?: string;
 	readonly branch?: string;
+	readonly create?: boolean;
 	readonly startPoint?: string;
-	readonly switch?: boolean;
-	readonly force?: boolean;
-	readonly prune?: boolean;
+	readonly remote?: string;
 	readonly mode?: "ff-only" | "merge" | "rebase";
 	readonly setUpstream?: boolean;
-	readonly depth?: number;
+	readonly step?: "start" | "continue" | "abort";
+	readonly ref?: string;
 	readonly noFf?: boolean;
-	readonly noCommit?: boolean;
-	readonly staged?: boolean;
-	readonly files?: readonly string[];
-	readonly file?: string;
-	readonly message?: string;
+	readonly onto?: string;
 	readonly resolution?: "stage" | "remove" | "ours" | "theirs";
-	readonly contextLines?: number;
-	readonly limit?: number;
-	readonly statOnly?: boolean;
-	readonly includeRemote?: boolean;
-	readonly pattern?: string;
-	readonly startLine?: number;
-	readonly endLine?: number;
+	readonly staged?: boolean;
 }
-
-export type GitReadonlyToolInput = Pick<
-	GitToolInput,
-	| "repoPath"
-	| "staged"
-	| "ref"
-	| "files"
-	| "contextLines"
-	| "limit"
-	| "statOnly"
-	| "includeRemote"
-	| "pattern"
-	| "file"
-	| "startLine"
-	| "endLine"
-> & {
-	readonly action: GitReadonlyAction;
-};
 
 export interface GitConflictBlock {
 	readonly startLine: number;
@@ -169,7 +90,7 @@ export interface GitStatusSummary {
 
 export interface GitWorkspaceMutationInfo {
 	readonly repoRoot: string;
-	readonly action: GitWriteAction;
+	readonly action: GitAction;
 	readonly scope: "exact" | "subtree";
 	readonly paths: readonly string[];
 	readonly summary: string;
@@ -185,17 +106,15 @@ export interface GitExecutionContext {
 	readonly resolvePath?: HostPathResolver;
 	readonly requestApproval?: ApprovalGate;
 	readonly requestGitCredentials?: GitCredentialProvider;
-	readonly onMainWriteRejected?: (action: GitWriteAction, summary: string) => void;
+	readonly onMainWriteRejected?: (action: GitAction, summary: string) => void;
 	readonly onWorkspaceMutated?: (info: GitWorkspaceMutationInfo) => Promise<void> | void;
-	readonly canSubagentExternalRead?: (canonicalKey: string) => boolean;
-	readonly grantSubagentExternalRead?: (canonicalKey: string, allowAll: boolean) => void;
 	readonly baseEnv?: NodeJS.ProcessEnv;
 	readonly signal?: AbortSignal;
 }
 
 export interface GitActionResult {
 	readonly ok: boolean;
-	readonly action: GitMainAction;
+	readonly action: GitAction;
 	readonly text: string;
 	readonly repoRoot?: string;
 	readonly rejectedByUser?: boolean;
@@ -207,13 +126,8 @@ export interface GitActionResult {
 const LOCAL_TIMEOUT_MS = 30_000;
 const LONG_TIMEOUT_MS = 120_000;
 const BINARY_SNIFF_BYTES = 8192;
-const DEFAULT_LOG_LIMIT = 20;
-const MAX_LOG_LIMIT = 100;
-const DEFAULT_TAG_LIMIT = 50;
-const MAX_TAG_LIMIT = 200;
 
-const READONLY_ACTION_SET: ReadonlySet<string> = new Set(GIT_READONLY_ACTIONS);
-const MAIN_ACTION_SET: ReadonlySet<string> = new Set(GIT_MAIN_ACTIONS);
+const GIT_ACTION_SET: ReadonlySet<string> = new Set(GIT_ACTIONS);
 
 function stringEnum(values: readonly string[], description: string): JsonSchema {
 	return {
@@ -223,85 +137,51 @@ function stringEnum(values: readonly string[], description: string): JsonSchema 
 	};
 }
 
-/** Flat strict-JSON-Schema-compatible schema for the main-agent 37-action git tool. */
-export const gitMainToolSchema: JsonSchema = {
+/** Flat strict-JSON-Schema-compatible schema for the 8-action collab git write tool. */
+export const gitToolSchema: JsonSchema = {
 	type: "object",
 	properties: {
-		action: stringEnum(GIT_MAIN_ACTIONS, "Git action to execute (9 read-only + 28 write actions)."),
-		repoPath: { type: "string", description: "Optional repository path within cwd (all actions except init/clone)." },
-		targetDir: { type: "string", description: "Target directory within cwd for init (default cwd) or clone." },
-		initialBranch: { type: "string", description: "Initial branch name for init." },
-		url: { type: "string", description: "Remote repository URL for clone, remote_add, or remote_set_url." },
-		name: { type: "string", description: "Branch, tag, or remote name." },
-		remote: { type: "string", description: "Configured remote name for fetch, pull, or push." },
-		ref: { type: "string", description: "Commit, branch, tag, or <rev>:<path> reference." },
-		refs: { type: "array", items: { type: "string" }, description: "Commit references for cherry_pick." },
-		onto: { type: "string", description: "Target upstream ref for rebase." },
-		branch: { type: "string", description: "Branch name for clone, pull, push, or switch." },
-		startPoint: { type: "string", description: "Optional starting ref for branch_create." },
-		switch: { type: "boolean", description: "Switch to the new branch after branch_create." },
-		force: { type: "boolean", description: "Force delete unmerged branch (-D) in branch_delete." },
-		prune: { type: "boolean", description: "Prune deleted remote-tracking refs during fetch." },
+		action: stringEnum(
+			GIT_ACTIONS,
+			"Core Git mutation action (commit, switch, pull, push, merge, rebase, resolve, restore).",
+		),
+		repoPath: { type: "string", description: "Optional repository path within cwd." },
+		files: {
+			type: "array",
+			items: { type: "string" },
+			description: "Explicit file paths within cwd and repoRoot (required for commit, resolve, restore).",
+		},
+		message: { type: "string", description: "Commit message (required for commit)." },
+		branch: { type: "string", description: "Branch name for switch, pull, or push." },
+		create: { type: "boolean", description: "Create the branch before switching (-c) in switch." },
+		startPoint: { type: "string", description: "Optional starting ref when switch has create=true." },
+		remote: { type: "string", description: "Configured remote name for pull or push." },
 		mode: stringEnum(["ff-only", "merge", "rebase"], "Pull strategy (default: ff-only)."),
 		setUpstream: { type: "boolean", description: "Set upstream tracking branch (-u) during push." },
-		depth: { type: "number", description: "Shallow clone depth (positive integer)." },
+		step: stringEnum(["start", "continue", "abort"], "Lifecycle step for merge or rebase (default: start)."),
+		ref: { type: "string", description: "Source branch or commit ref for merge (step=start)." },
 		noFf: { type: "boolean", description: "Create a merge commit even on fast-forward (--no-ff)." },
-		noCommit: { type: "boolean", description: "Apply changes without committing (-n) for cherry_pick/revert." },
-		staged: { type: "boolean", description: "Inspect staged diff or unstage files in restore (--staged)." },
-		files: { type: "array", items: { type: "string" }, description: "Explicit file paths within cwd and repoRoot." },
-		file: { type: "string", description: "File path within cwd and repoRoot for blame." },
-		message: { type: "string", description: "Commit message for stage_and_commit or annotation for tag_create." },
-		resolution: stringEnum(["stage", "remove", "ours", "theirs"], "Conflict resolution mode for mark_resolved."),
-		contextLines: { type: "number", description: "Unified diff context lines (-U<n>)." },
-		limit: { type: "number", description: "Maximum number of entries for log (max 100) or tag_list (max 200)." },
-		statOnly: { type: "boolean", description: "Show only diffstat in show." },
-		includeRemote: { type: "boolean", description: "Include remote-tracking branches (-a) in branch_list." },
-		pattern: { type: "string", description: "Optional glob filter for tag_list." },
-		startLine: { type: "number", description: "1-based starting line for blame." },
-		endLine: { type: "number", description: "1-based ending line for blame." },
+		onto: { type: "string", description: "Target upstream ref for rebase (step=start)." },
+		resolution: stringEnum(["stage", "remove", "ours", "theirs"], "Conflict resolution mode for resolve."),
+		staged: {
+			type: "boolean",
+			description: "Unstage index entries without touching working tree (--staged) in restore.",
+		},
 	},
 	required: ["action"],
 };
 
-/** Flat strict-JSON-Schema-compatible schema for the subagent 9-action read-only git tool. */
-export const gitReadonlyToolSchema: JsonSchema = {
-	type: "object",
-	properties: {
-		action: stringEnum(GIT_READONLY_ACTIONS, "Read-only Git action to execute."),
-		repoPath: { type: "string", description: "Optional repository path within cwd." },
-		staged: { type: "boolean", description: "Inspect staged changes (--cached) in diff." },
-		ref: { type: "string", description: "Commit, branch, tag, or <rev>:<path> reference." },
-		files: { type: "array", items: { type: "string" }, description: "Optional file paths within cwd and repoRoot." },
-		file: { type: "string", description: "File path within cwd and repoRoot for blame." },
-		contextLines: { type: "number", description: "Unified diff context lines (-U<n>)." },
-		limit: { type: "number", description: "Maximum number of entries for log (max 100) or tag_list (max 200)." },
-		statOnly: { type: "boolean", description: "Show only diffstat in show." },
-		includeRemote: { type: "boolean", description: "Include remote-tracking branches (-a) in branch_list." },
-		pattern: { type: "string", description: "Optional glob filter for tag_list." },
-		startLine: { type: "number", description: "1-based starting line for blame." },
-		endLine: { type: "number", description: "1-based ending line for blame." },
-	},
-	required: ["action"],
-};
-
-/** Return true iff action is one of the 9 read-only Git actions. */
-export function isGitReadonlyAction(action: string): action is GitReadonlyAction {
-	return READONLY_ACTION_SET.has(action);
-}
-
-/** Return true iff the Git write action belongs to the 8 high-risk single-agent gated write categories. */
-export function isSingleAgentGatedGitWrite(params: GitToolInput): boolean {
+/** Return true iff the Git action is irreversible/external and requires confirmation even outside collab mode. */
+export function isHighRiskGitAction(params: GitToolInput): boolean {
 	switch (params.action) {
 		case "restore":
 			return params.staged !== true;
-		case "branch_delete":
-			return params.force === true;
-		case "merge_abort":
-		case "rebase_abort":
-		case "cherry_pick_abort":
-		case "revert_abort":
+		case "resolve":
+			return params.resolution === "remove";
+		case "merge":
+		case "rebase":
+			return params.step === "abort";
 		case "push":
-		case "remote_set_url":
 			return true;
 		default:
 			return false;
@@ -519,26 +399,6 @@ function validateRefName(ref: string, label: string): string | undefined {
 	return undefined;
 }
 
-function validateFetchRef(ref: string): string | undefined {
-	const baseErr = validateRefName(ref, "fetch ref");
-	if (baseErr) return baseErr;
-	if (ref.startsWith("+")) return `Invalid fetch ref "${ref}": force refspec '+' is forbidden.`;
-	if (ref.includes(":")) return `Invalid fetch ref "${ref}": refspec ':' mapping is forbidden.`;
-	if (/[*?[]/.test(ref)) return `Invalid fetch ref "${ref}": wildcard refspec characters are forbidden.`;
-	return undefined;
-}
-
-function validateTagName(name: string): string | undefined {
-	if (!name || name.trim() !== name) return "Tag name must not be empty or contain surrounding whitespace.";
-	if (name.startsWith("-") || name.startsWith("/") || name.endsWith("/") || name.endsWith(".lock")) {
-		return `Invalid tag name "${name}".`;
-	}
-	if (name.includes("..") || name.includes("@{") || name.includes("//") || /[+:*?[\\\s\x00-\x1f\x7f~^]/.test(name)) {
-		return `Invalid tag name "${name}".`;
-	}
-	return undefined;
-}
-
 function validateBranchNameSync(branch: string): string | undefined {
 	if (!branch || branch.trim() !== branch) return "Branch name must not be empty or have surrounding whitespace.";
 	if (
@@ -665,43 +525,6 @@ function extractFieldAfterNthSpace(line: string, spaceCount: number): string {
 		if (pos === -1) return "";
 	}
 	return line.slice(pos + 1);
-}
-
-function formatStatusText(status: GitStatusSummary): string {
-	const lines: string[] = [];
-	const headLine =
-		status.upstream !== undefined
-			? `On branch ${status.branch} (upstream ${status.upstream}, +${status.ahead}/-${status.behind})`
-			: `On branch ${status.branch}${status.oid && status.oid !== "(initial)" ? ` (${status.oid.slice(0, 7)})` : ""}`;
-	lines.push(headLine);
-	if (status.inProgress.length > 0) {
-		lines.push(`In progress: ${status.inProgress.join(", ")}`);
-	}
-	if (status.unmerged.length > 0) {
-		lines.push("Unmerged (conflicts):");
-		for (const item of status.unmerged) lines.push(`  ${item.xy} ${item.path}`);
-	}
-	if (status.staged.length > 0) {
-		lines.push("Staged:");
-		for (const item of status.staged) lines.push(`  ${item}`);
-	}
-	if (status.unstaged.length > 0) {
-		lines.push("Unstaged:");
-		for (const item of status.unstaged) lines.push(`  ${item}`);
-	}
-	if (status.untracked.length > 0) {
-		lines.push("Untracked:");
-		for (const item of status.untracked) lines.push(`  ${item}`);
-	}
-	if (
-		status.unmerged.length === 0 &&
-		status.staged.length === 0 &&
-		status.unstaged.length === 0 &&
-		status.untracked.length === 0
-	) {
-		lines.push("Working tree clean.");
-	}
-	return lines.join("\n");
 }
 
 function scanTextConflictBlocks(content: string): GitConflictBlock[] {
@@ -948,36 +771,6 @@ async function hasCommitHooksOrCustomHooksPath(
 	return false;
 }
 
-function getPositiveInt(
-	value: number | undefined,
-	name: string,
-	max?: number,
-): { readonly ok: true; readonly value: number | undefined } | { readonly ok: false; readonly error: string } {
-	if (value === undefined) return { ok: true, value: undefined };
-	if (!Number.isInteger(value) || value < 1) {
-		return { ok: false, error: `${name} must be a positive integer.` };
-	}
-	if (max !== undefined && value > max) {
-		return { ok: false, error: `${name} must not exceed ${max}.` };
-	}
-	return { ok: true, value };
-}
-
-function getNonNegativeInt(
-	value: number | undefined,
-	name: string,
-	max?: number,
-): { readonly ok: true; readonly value: number | undefined } | { readonly ok: false; readonly error: string } {
-	if (value === undefined) return { ok: true, value: undefined };
-	if (!Number.isInteger(value) || value < 0) {
-		return { ok: false, error: `${name} must be a non-negative integer.` };
-	}
-	if (max !== undefined && value > max) {
-		return { ok: false, error: `${name} must not exceed ${max}.` };
-	}
-	return { ok: true, value };
-}
-
 async function resolveInputPath(
 	rawPath: string,
 	baseDir: string,
@@ -987,57 +780,6 @@ async function resolveInputPath(
 	return ctx.resolvePath ? await ctx.resolvePath(rawPath, baseDir, mode) : resolve(baseDir, rawPath);
 }
 
-async function ensureSubagentExternalRead(
-	ctx: GitExecutionContext,
-	target: {
-		readonly displayPath: string;
-		readonly absolutePath: string;
-		readonly canonicalKey: string;
-		readonly targetKind: "file" | "directory";
-		readonly reason: string;
-	},
-): Promise<
-	{ readonly allowed: true } | { readonly allowed: false; readonly rejectedByUser: boolean; readonly error: string }
-> {
-	if (ctx.canSubagentExternalRead?.(target.canonicalKey)) {
-		return { allowed: true };
-	}
-	if (!ctx.hasUI || !ctx.requestApproval) {
-		return {
-			allowed: false,
-			rejectedByUser: false,
-			error: `Subagent access outside cwd ("${target.displayPath}") requires interactive external_read approval.`,
-		};
-	}
-	const decision = await ctx.requestApproval(
-		{
-			requestId: randomUUID(),
-			sessionId: ctx.sessionId,
-			actor: ctx.actor,
-			operation: {
-				kind: "external_read",
-				toolName: "git",
-				displayPath: target.displayPath,
-				absolutePath: target.absolutePath,
-				canonicalKey: target.canonicalKey,
-				targetKind: target.targetKind,
-				reason: target.reason,
-			},
-			scopeOption: "subagent_read_all",
-		},
-		ctx.signal,
-	);
-	if (decision.kind === "reject") {
-		return {
-			allowed: false,
-			rejectedByUser: true,
-			error: `External read of "${target.displayPath}" was rejected by user.`,
-		};
-	}
-	ctx.grantSubagentExternalRead?.(target.canonicalKey, decision.kind === "allow_subagent_all");
-	return { allowed: true };
-}
-
 interface ResolvedRepoContext {
 	readonly baseDir: string;
 	readonly cwdReal: string;
@@ -1045,16 +787,12 @@ interface ResolvedRepoContext {
 	readonly gitPaths: GitRepoPaths;
 	readonly repoRootReal: string;
 	readonly repoRootKey: string;
-	readonly subagentSubtreePosix: string | undefined;
 }
 
 async function resolveRepoContext(
 	ctx: GitExecutionContext,
 	repoPath: string | undefined,
-): Promise<
-	| { readonly ok: true; readonly repo: ResolvedRepoContext }
-	| { readonly ok: false; readonly rejectedByUser?: boolean; readonly error: string }
-> {
+): Promise<{ readonly ok: true; readonly repo: ResolvedRepoContext } | { readonly ok: false; readonly error: string }> {
 	const cwdReal = await resolveRealPathWithMissingTail(ctx.cwd);
 	const cwdKey = toCanonicalKey(cwdReal);
 
@@ -1064,20 +802,7 @@ async function resolveRepoContext(
 		const realRepoPath = await resolveRealPathWithMissingTail(absRepoPath);
 		const repoPathKey = toCanonicalKey(realRepoPath);
 		if (!isCanonicalKeyWithin(cwdKey, repoPathKey)) {
-			if (ctx.actor.kind === "subagent") {
-				const approval = await ensureSubagentExternalRead(ctx, {
-					displayPath: repoPath,
-					absolutePath: realRepoPath,
-					canonicalKey: repoPathKey,
-					targetKind: "directory",
-					reason: `git repoPath "${repoPath}" outside subagent cwd`,
-				});
-				if (!approval.allowed) {
-					return { ok: false, rejectedByUser: approval.rejectedByUser, error: approval.error };
-				}
-			} else {
-				return { ok: false, error: `repoPath "${repoPath}" resolves outside cwd "${ctx.cwd}".` };
-			}
+			return { ok: false, error: `repoPath "${repoPath}" resolves outside cwd "${ctx.cwd}".` };
 		}
 		baseDir = realRepoPath;
 	}
@@ -1089,19 +814,6 @@ async function resolveRepoContext(
 	const repoRootReal = await resolveRealPathWithMissingTail(gitPaths.repoRoot);
 	const repoRootKey = toCanonicalKey(repoRootReal);
 
-	let subagentSubtreePosix: string | undefined;
-	if (
-		ctx.actor.kind === "subagent" &&
-		repoRootKey !== cwdKey &&
-		isCanonicalKeyWithin(repoRootKey, cwdKey) &&
-		!ctx.canSubagentExternalRead?.(repoRootKey)
-	) {
-		const rel = relative(repoRootReal, cwdReal).split(sep).join("/");
-		if (rel && rel !== "." && !rel.startsWith("../")) {
-			subagentSubtreePosix = rel;
-		}
-	}
-
 	return {
 		ok: true,
 		repo: {
@@ -1111,7 +823,6 @@ async function resolveRepoContext(
 			gitPaths,
 			repoRootReal,
 			repoRootKey,
-			subagentSubtreePosix,
 		},
 	};
 }
@@ -1176,17 +887,6 @@ async function resolveScopedFiles(
 	return { ok: true, resolved: { absolutePaths, repoRelativePosixPaths } };
 }
 
-function parseShowObjectSyntax(ref: string): { readonly rev: string; readonly objPath: string } | undefined {
-	const colonIndex = ref.indexOf(":");
-	if (colonIndex <= 0) return undefined;
-	// Avoid misclassifying reflog expressions like HEAD@{0} or commit^{/msg}
-	if (ref.slice(0, colonIndex).includes("@{")) return undefined;
-	const rev = ref.slice(0, colonIndex);
-	const objPath = ref.slice(colonIndex + 1);
-	if (!objPath) return undefined;
-	return { rev, objPath };
-}
-
 async function authorizeWriteAction(
 	params: GitToolInput,
 	ctx: GitExecutionContext,
@@ -1203,8 +903,8 @@ async function authorizeWriteAction(
 			error: `Git write action "${params.action}" is not available to subagents.`,
 		};
 	}
-	const action = params.action as GitWriteAction;
-	const requiresApproval = ctx.isCollabActive || (ctx.hasUI && isSingleAgentGatedGitWrite(params));
+	const action = params.action;
+	const requiresApproval = ctx.isCollabActive || (ctx.hasUI && isHighRiskGitAction(params));
 	if (!requiresApproval) {
 		return { approved: true };
 	}
@@ -1417,7 +1117,7 @@ function parseHttpRemoteTarget(
 }
 
 async function runWithOptionalAskpassRetry(options: {
-	readonly action: "clone" | "fetch" | "pull" | "push";
+	readonly action: "pull" | "push";
 	readonly ctx: GitExecutionContext;
 	readonly runGit: GitRunner;
 	readonly configCwd: string;
@@ -1551,456 +1251,23 @@ function formatExecOutput(result: ProcessExecResult, stdoutRedaction: "url_only"
 	return out || err || "(no output)";
 }
 
-/** Execute one of the 37 Git actions with validation, dual-mode approvals, lock ordering, and credential protection. */
+/** Execute one of the 8 core Git mutation actions with validation, approvals, lock ordering, and credential protection. */
 export async function executeGitAction(params: GitToolInput, ctx: GitExecutionContext): Promise<GitActionResult> {
 	const action = params.action;
 	// Trust-boundary check for runtime action string from model/tool call arguments.
-	if (!MAIN_ACTION_SET.has(action)) {
+	if (!GIT_ACTION_SET.has(action)) {
 		return { ok: false, action, text: `Unknown git action "${String(action)}".` };
 	}
 
 	const runGit = createGitRunner(ctx);
 
-	if (action === "init") {
-		return await handleInit(params, ctx, runGit);
-	}
-	if (action === "clone") {
-		return await handleClone(params, ctx, runGit);
-	}
-
 	const repoRes = await resolveRepoContext(ctx, params.repoPath);
 	if (!repoRes.ok) {
-		return { ok: false, action, rejectedByUser: repoRes.rejectedByUser, text: repoRes.error };
+		return { ok: false, action, text: repoRes.error };
 	}
 	const repo = repoRes.repo;
 
 	switch (action) {
-		// ======================== 9 Read-only Actions ========================
-		case "status": {
-			const args = ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z"];
-			if (repo.subagentSubtreePosix) args.push("--", repo.subagentSubtreePosix);
-			const res = await runGit(args, { cwd: repo.repoRootReal, timeout: LOCAL_TIMEOUT_MS });
-			if (res.code !== 0) {
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: formatExecOutput(res, "full") };
-			}
-			const parsed = parsePorcelainV2Status(res.stdout, repo.gitPaths.gitDir);
-			return {
-				ok: true,
-				action,
-				repoRoot: repo.repoRootReal,
-				text: formatStatusText(parsed),
-				data: { status: parsed },
-			};
-		}
-
-		case "diff": {
-			const contextLinesRes = getNonNegativeInt(params.contextLines, "contextLines", 100);
-			if (!contextLinesRes.ok)
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: contextLinesRes.error };
-			if (params.ref !== undefined) {
-				const refErr = validateRefName(params.ref, "ref");
-				if (refErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: refErr };
-			}
-			const args = ["--no-optional-locks", "diff"];
-			if (params.staged) args.push("--cached");
-			if (contextLinesRes.value !== undefined) args.push(`-U${contextLinesRes.value}`);
-			if (params.ref !== undefined) args.push(params.ref);
-			if (params.files && params.files.length > 0) {
-				const scoped = await resolveScopedFiles(params.files, repo, ctx, { mode: "read", forbidRepoRoot: false });
-				if (!scoped.ok) return { ok: false, action, repoRoot: repo.repoRootReal, text: scoped.error };
-				args.push("--", ...scoped.resolved.repoRelativePosixPaths);
-			} else if (repo.subagentSubtreePosix) {
-				args.push("--", repo.subagentSubtreePosix);
-			}
-			const res = await runGit(args, { cwd: repo.repoRootReal, timeout: LOCAL_TIMEOUT_MS });
-			if (res.code !== 0) {
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: formatExecOutput(res, "full") };
-			}
-			const output = redactGitCredentials(res.stdout, "url_only").trimEnd();
-			return { ok: true, action, repoRoot: repo.repoRootReal, text: output || "(no diff)" };
-		}
-
-		case "log": {
-			const limitRes = getPositiveInt(params.limit, "limit", MAX_LOG_LIMIT);
-			if (!limitRes.ok) return { ok: false, action, repoRoot: repo.repoRootReal, text: limitRes.error };
-			const limit = limitRes.value ?? DEFAULT_LOG_LIMIT;
-			if (params.ref !== undefined) {
-				const refErr = validateRefName(params.ref, "ref");
-				if (refErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: refErr };
-			}
-			const args = [
-				"--no-optional-locks",
-				"log",
-				"-n",
-				String(limit),
-				"--pretty=format:%h %ad %an | %s",
-				"--date=short",
-			];
-			if (params.ref !== undefined) args.push(params.ref);
-			if (params.files && params.files.length > 0) {
-				const scoped = await resolveScopedFiles(params.files, repo, ctx, { mode: "read", forbidRepoRoot: false });
-				if (!scoped.ok) return { ok: false, action, repoRoot: repo.repoRootReal, text: scoped.error };
-				args.push("--", ...scoped.resolved.repoRelativePosixPaths);
-			} else if (repo.subagentSubtreePosix) {
-				args.push("--", repo.subagentSubtreePosix);
-			}
-			const res = await runGit(args, { cwd: repo.repoRootReal, timeout: LOCAL_TIMEOUT_MS });
-			if (res.code !== 0) {
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: formatExecOutput(res, "full") };
-			}
-			return { ok: true, action, repoRoot: repo.repoRootReal, text: formatExecOutput(res, "url_only") };
-		}
-
-		case "show": {
-			if (!params.ref) {
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: "show requires 'ref'." };
-			}
-			const refErr = validateRefName(params.ref, "ref");
-			if (refErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: refErr };
-
-			const objectSpec = parseShowObjectSyntax(params.ref);
-			if (objectSpec && ctx.actor.kind === "subagent") {
-				const baseForObj =
-					objectSpec.objPath.startsWith("./") || objectSpec.objPath.startsWith("../")
-						? repo.baseDir
-						: repo.repoRootReal;
-				const absObj = resolve(baseForObj, objectSpec.objPath);
-				const realObj = await resolveRealPathWithMissingTail(absObj);
-				const objKey = toCanonicalKey(realObj);
-				if (!isCanonicalKeyWithin(repo.cwdKey, objKey)) {
-					const approval = await ensureSubagentExternalRead(ctx, {
-						displayPath: objectSpec.objPath,
-						absolutePath: realObj,
-						canonicalKey: objKey,
-						targetKind: "file",
-						reason: `git show ${params.ref} outside subagent cwd`,
-					});
-					if (!approval.allowed) {
-						return {
-							ok: false,
-							action,
-							repoRoot: repo.repoRootReal,
-							rejectedByUser: approval.rejectedByUser,
-							text: approval.error,
-						};
-					}
-				}
-			}
-
-			const args = ["--no-optional-locks", "show"];
-			if (params.statOnly) args.push("--stat");
-			args.push(params.ref);
-			if (!objectSpec && repo.subagentSubtreePosix) {
-				args.push("--", repo.subagentSubtreePosix);
-			}
-			const res = await runGit(args, { cwd: repo.repoRootReal, timeout: LOCAL_TIMEOUT_MS });
-			if (res.code !== 0) {
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: formatExecOutput(res, "full") };
-			}
-			const output = redactGitCredentials(res.stdout, "url_only").trimEnd();
-			return { ok: true, action, repoRoot: repo.repoRootReal, text: output || "(no output)" };
-		}
-
-		case "branch_list": {
-			const args = [
-				"--no-optional-locks",
-				"branch",
-				"--format=%(HEAD) %(refname:short) %(objectname:short) %(upstream:short)",
-			];
-			if (params.includeRemote) args.push("-a");
-			const res = await runGit(args, { cwd: repo.repoRootReal, timeout: LOCAL_TIMEOUT_MS });
-			if (res.code !== 0) {
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: formatExecOutput(res, "full") };
-			}
-			return { ok: true, action, repoRoot: repo.repoRootReal, text: formatExecOutput(res, "url_only") };
-		}
-
-		case "tag_list": {
-			const limitRes = getPositiveInt(params.limit, "limit", MAX_TAG_LIMIT);
-			if (!limitRes.ok) return { ok: false, action, repoRoot: repo.repoRootReal, text: limitRes.error };
-			const limit = limitRes.value ?? DEFAULT_TAG_LIMIT;
-			const args = ["--no-optional-locks", "tag", "--list", "--sort=-creatordate"];
-			if (params.pattern !== undefined) {
-				if (params.pattern.startsWith("-") || /[\x00-\x1f\x7f]/.test(params.pattern)) {
-					return {
-						ok: false,
-						action,
-						repoRoot: repo.repoRootReal,
-						text: `Invalid tag pattern "${params.pattern}".`,
-					};
-				}
-				args.push("--", params.pattern);
-			}
-			const res = await runGit(args, { cwd: repo.repoRootReal, timeout: LOCAL_TIMEOUT_MS });
-			if (res.code !== 0) {
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: formatExecOutput(res, "full") };
-			}
-			const tags = res.stdout
-				.split(/\r?\n/)
-				.map((line) => line.trim())
-				.filter((line) => line.length > 0);
-			const sliced = tags.slice(0, limit);
-			const suffix = tags.length > limit ? `\n... (${tags.length - limit} more tags omitted)` : "";
-			return {
-				ok: true,
-				action,
-				repoRoot: repo.repoRootReal,
-				text: sliced.length > 0 ? `${sliced.join("\n")}${suffix}` : "(no tags)",
-			};
-		}
-
-		case "remote_list": {
-			const res = await runGit(["--no-optional-locks", "remote", "-v"], {
-				cwd: repo.repoRootReal,
-				timeout: LOCAL_TIMEOUT_MS,
-			});
-			if (res.code !== 0) {
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: formatExecOutput(res, "full") };
-			}
-			const output = redactGitCredentials(res.stdout, "full").trimEnd();
-			return { ok: true, action, repoRoot: repo.repoRootReal, text: output || "(no remotes)" };
-		}
-
-		case "blame": {
-			if (!params.file) {
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: "blame requires 'file'." };
-			}
-			const startRes = getPositiveInt(params.startLine, "startLine");
-			if (!startRes.ok) return { ok: false, action, repoRoot: repo.repoRootReal, text: startRes.error };
-			const endRes = getPositiveInt(params.endLine, "endLine");
-			if (!endRes.ok) return { ok: false, action, repoRoot: repo.repoRootReal, text: endRes.error };
-			if (startRes.value !== undefined && endRes.value !== undefined && endRes.value < startRes.value) {
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: "endLine must be >= startLine." };
-			}
-			const scoped = await resolveScopedFiles([params.file], repo, ctx, { mode: "read", forbidRepoRoot: true });
-			if (!scoped.ok) return { ok: false, action, repoRoot: repo.repoRootReal, text: scoped.error };
-			const args = ["--no-optional-locks", "blame"];
-			if (startRes.value !== undefined || endRes.value !== undefined) {
-				const start = startRes.value ?? 1;
-				const end = endRes.value ?? start;
-				args.push("-L", `${start},${end}`);
-			}
-			args.push("--", scoped.resolved.repoRelativePosixPaths[0]!);
-			const res = await runGit(args, { cwd: repo.repoRootReal, timeout: LOCAL_TIMEOUT_MS });
-			if (res.code !== 0) {
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: formatExecOutput(res, "full") };
-			}
-			const output = redactGitCredentials(res.stdout, "url_only").trimEnd();
-			return { ok: true, action, repoRoot: repo.repoRootReal, text: output || "(empty blame)" };
-		}
-
-		case "conflicts": {
-			const extra = repo.subagentSubtreePosix ? [repo.subagentSubtreePosix] : [];
-			const conflicts = await scanConflicts(repo.repoRootReal, repo.gitPaths.gitDir, runGit, extra);
-			return {
-				ok: true,
-				action,
-				repoRoot: repo.repoRootReal,
-				text: formatConflictsText(conflicts),
-				conflicts,
-				data: { conflicts },
-			};
-		}
-
-		// ======================== 26 In-Repo Write Actions ========================
-		case "remote_add": {
-			if (!params.name || !params.url) {
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: "remote_add requires 'name' and 'url'." };
-			}
-			const nameErr = validateRemoteName(params.name);
-			if (nameErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: nameErr };
-			const urlCheck = validateGitRemoteUrl(params.url);
-			if (!urlCheck.ok) return { ok: false, action, repoRoot: repo.repoRootReal, text: urlCheck.error };
-
-			const auth = await authorizeWriteAction(
-				params,
-				ctx,
-				repo.repoRootReal,
-				`Add remote ${params.name} -> ${redactGitCredentials(urlCheck.url, "full")}`,
-				[`remote: ${params.name}`, `url: ${redactGitCredentials(urlCheck.url, "full")}`],
-			);
-			if (!auth.approved) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					rejectedByUser: auth.rejectedByUser,
-					text: auth.error,
-				};
-			}
-
-			const res = await withGitRepoLock(repo.gitPaths.commonGitDir, () =>
-				runGit(["remote", "add", "--", params.name!, urlCheck.url], {
-					cwd: repo.repoRootReal,
-					timeout: LOCAL_TIMEOUT_MS,
-				}),
-			);
-			return {
-				ok: res.code === 0,
-				action,
-				repoRoot: repo.repoRootReal,
-				text:
-					res.code === 0
-						? `Added remote "${params.name}" -> ${redactGitCredentials(urlCheck.url, "full")}`
-						: formatExecOutput(res, "full"),
-			};
-		}
-
-		case "remote_set_url": {
-			if (!params.name || !params.url) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					text: "remote_set_url requires 'name' and 'url'.",
-				};
-			}
-			const remoteErr = await ensureConfiguredRemote(repo.repoRootReal, params.name, runGit);
-			if (remoteErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: remoteErr };
-			const urlCheck = validateGitRemoteUrl(params.url);
-			if (!urlCheck.ok) return { ok: false, action, repoRoot: repo.repoRootReal, text: urlCheck.error };
-
-			const oldUrl = (await getRemoteUrl(repo.repoRootReal, params.name, runGit)) ?? "(unknown)";
-			const auth = await authorizeWriteAction(params, ctx, repo.repoRootReal, `Change remote "${params.name}" URL`, [
-				`remote: ${params.name}`,
-				`old: ${redactGitCredentials(oldUrl, "full")}`,
-				`new: ${redactGitCredentials(urlCheck.url, "full")}`,
-			]);
-			if (!auth.approved) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					rejectedByUser: auth.rejectedByUser,
-					text: auth.error,
-				};
-			}
-
-			const res = await withGitRepoLock(repo.gitPaths.commonGitDir, () =>
-				runGit(["remote", "set-url", "--", params.name!, urlCheck.url], {
-					cwd: repo.repoRootReal,
-					timeout: LOCAL_TIMEOUT_MS,
-				}),
-			);
-			return {
-				ok: res.code === 0,
-				action,
-				repoRoot: repo.repoRootReal,
-				text:
-					res.code === 0
-						? `Updated remote "${params.name}" URL to ${redactGitCredentials(urlCheck.url, "full")}`
-						: formatExecOutput(res, "full"),
-			};
-		}
-
-		case "remote_remove": {
-			if (!params.name) {
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: "remote_remove requires 'name'." };
-			}
-			const remoteErr = await ensureConfiguredRemote(repo.repoRootReal, params.name, runGit);
-			if (remoteErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: remoteErr };
-
-			const oldUrl = (await getRemoteUrl(repo.repoRootReal, params.name, runGit)) ?? "(unknown)";
-			const auth = await authorizeWriteAction(params, ctx, repo.repoRootReal, `Remove remote "${params.name}"`, [
-				`remote: ${params.name}`,
-				`url: ${redactGitCredentials(oldUrl, "full")}`,
-			]);
-			if (!auth.approved) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					rejectedByUser: auth.rejectedByUser,
-					text: auth.error,
-				};
-			}
-
-			const res = await withGitRepoLock(repo.gitPaths.commonGitDir, () =>
-				runGit(["remote", "remove", params.name!], {
-					cwd: repo.repoRootReal,
-					timeout: LOCAL_TIMEOUT_MS,
-				}),
-			);
-			return {
-				ok: res.code === 0,
-				action,
-				repoRoot: repo.repoRootReal,
-				text: res.code === 0 ? `Removed remote "${params.name}".` : formatExecOutput(res, "full"),
-			};
-		}
-
-		case "fetch": {
-			const resolvedRemote = await resolveDefaultRemote(repo.repoRootReal, params.remote, runGit);
-			if (!resolvedRemote.ok) return { ok: false, action, repoRoot: repo.repoRootReal, text: resolvedRemote.error };
-			if (params.ref !== undefined) {
-				const fetchRefErr = validateFetchRef(params.ref);
-				if (fetchRefErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: fetchRefErr };
-			}
-			const remoteUrl = await getRemoteUrl(repo.repoRootReal, resolvedRemote.remote, runGit);
-			if (remoteUrl) {
-				const urlCheck = validateGitRemoteUrl(remoteUrl);
-				if (!urlCheck.ok) return { ok: false, action, repoRoot: repo.repoRootReal, text: urlCheck.error };
-			}
-
-			const auth = await authorizeWriteAction(
-				params,
-				ctx,
-				repo.repoRootReal,
-				`Fetch from ${resolvedRemote.remote}${params.ref ? ` (${params.ref})` : ""}`,
-				[
-					`remote: ${resolvedRemote.remote}`,
-					...(remoteUrl ? [`url: ${redactGitCredentials(remoteUrl, "full")}`] : []),
-					...(params.ref ? [`ref: ${params.ref}`] : []),
-					...(params.prune ? ["prune: true"] : []),
-				],
-			);
-			if (!auth.approved) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					rejectedByUser: auth.rejectedByUser,
-					text: auth.error,
-				};
-			}
-
-			const baseArgs = ["fetch"];
-			if (params.prune) baseArgs.push("--prune");
-			baseArgs.push("--", resolvedRemote.remote);
-			if (params.ref !== undefined) baseArgs.push(params.ref);
-
-			const outcome = await runWithOptionalAskpassRetry({
-				action: "fetch",
-				ctx,
-				runGit,
-				configCwd: repo.repoRootReal,
-				remoteUrl,
-				executeAttempt: (prefixArgs, extraEnv) =>
-					withGitRepoLock(repo.gitPaths.commonGitDir, () =>
-						runGit([...prefixArgs, ...baseArgs], {
-							cwd: repo.repoRootReal,
-							timeout: LONG_TIMEOUT_MS,
-							extraEnv,
-						}),
-					),
-			});
-
-			if (outcome.result.code !== 0) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					authErrorKind: outcome.authErrorKind,
-					text: outcome.authErrorKind
-						? formatAuthGuidance(outcome.authErrorKind, outcome.result.stderr)
-						: formatExecOutput(outcome.result, "full"),
-				};
-			}
-			const baseText = formatExecOutput(outcome.result, "full");
-			const text = outcome.persistenceNote ? `${baseText}\n${outcome.persistenceNote}` : baseText;
-			return { ok: true, action, repoRoot: repo.repoRootReal, text };
-		}
-
 		case "pull": {
 			const resolvedRemote = await resolveDefaultRemote(repo.repoRootReal, params.remote, runGit);
 			if (!resolvedRemote.ok) return { ok: false, action, repoRoot: repo.repoRootReal, text: resolvedRemote.error };
@@ -2195,139 +1462,36 @@ export async function executeGitAction(params: GitToolInput, ctx: GitExecutionCo
 			return { ok: true, action, repoRoot: repo.repoRootReal, text };
 		}
 
-		case "branch_create": {
-			if (!params.name) {
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: "branch_create requires 'name'." };
-			}
-			const branchErr = await validateBranchName(repo.repoRootReal, params.name, runGit);
-			if (branchErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: branchErr };
-			if (params.startPoint !== undefined) {
-				const spErr = validateRefName(params.startPoint, "startPoint");
-				if (spErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: spErr };
-			}
-
-			const doSwitch = params.switch === true;
-			const auth = await authorizeWriteAction(
-				params,
-				ctx,
-				repo.repoRootReal,
-				`${doSwitch ? "Create and switch to" : "Create"} branch "${params.name}"`,
-				[
-					`branch: ${params.name}`,
-					...(params.startPoint ? [`startPoint: ${params.startPoint}`] : []),
-					`switch: ${doSwitch}`,
-				],
-			);
-			if (!auth.approved) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					rejectedByUser: auth.rejectedByUser,
-					text: auth.error,
-				};
-			}
-
-			if (doSwitch) {
-				const args = ["switch", "-c", params.name];
-				if (params.startPoint !== undefined) args.push(params.startPoint);
-				const res = await withGitRepoLock(repo.gitPaths.commonGitDir, () =>
-					withFileMutationQueue(
-						repo.repoRootReal,
-						async () => {
-							const out = await runGit(args, { cwd: repo.repoRootReal, timeout: LONG_TIMEOUT_MS });
-							if (out.code === 0) {
-								await ctx.onWorkspaceMutated?.({
-									repoRoot: repo.repoRootReal,
-									action: "branch_create",
-									scope: "subtree",
-									paths: [repo.repoRootReal],
-									summary: `git switch -c ${params.name}`,
-								});
-							}
-							return out;
-						},
-						{ mode: "subtree" },
-					),
-				);
-				return { ok: res.code === 0, action, repoRoot: repo.repoRootReal, text: formatExecOutput(res, "full") };
-			}
-
-			const args = ["branch", "--", params.name];
-			if (params.startPoint !== undefined) args.push(params.startPoint);
-			const res = await withGitRepoLock(repo.gitPaths.commonGitDir, () =>
-				runGit(args, { cwd: repo.repoRootReal, timeout: LOCAL_TIMEOUT_MS }),
-			);
-			return {
-				ok: res.code === 0,
-				action,
-				repoRoot: repo.repoRootReal,
-				text: res.code === 0 ? `Created branch "${params.name}".` : formatExecOutput(res, "full"),
-			};
-		}
-
-		case "branch_delete": {
-			if (!params.name) {
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: "branch_delete requires 'name'." };
-			}
-			const branchErr = await validateBranchName(repo.repoRootReal, params.name, runGit);
-			if (branchErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: branchErr };
-
-			const current = await getCurrentBranchName(repo.repoRootReal, runGit);
-			if (current === params.name) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					text: `Cannot delete the currently checked-out branch "${params.name}".`,
-				};
-			}
-
-			const force = params.force === true;
-			const auth = await authorizeWriteAction(
-				params,
-				ctx,
-				repo.repoRootReal,
-				force
-					? `Force delete branch "${params.name}" (-D) — WARNING: may discard unmerged commits`
-					: `Delete merged branch "${params.name}" (-d)`,
-				[
-					`branch: ${params.name}`,
-					`flag: ${force ? "-D (force delete, may discard unmerged commits)" : "-d (merged only)"}`,
-				],
-			);
-			if (!auth.approved) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					rejectedByUser: auth.rejectedByUser,
-					text: auth.error,
-				};
-			}
-
-			const res = await withGitRepoLock(repo.gitPaths.commonGitDir, () =>
-				runGit(["branch", force ? "-D" : "-d", "--", params.name!], {
-					cwd: repo.repoRootReal,
-					timeout: LOCAL_TIMEOUT_MS,
-				}),
-			);
-			return { ok: res.code === 0, action, repoRoot: repo.repoRootReal, text: formatExecOutput(res, "full") };
-		}
-
 		case "switch": {
 			if (!params.branch) {
 				return { ok: false, action, repoRoot: repo.repoRootReal, text: "switch requires 'branch'." };
 			}
 			const branchErr = await validateBranchName(repo.repoRootReal, params.branch, runGit);
 			if (branchErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: branchErr };
+			if (params.startPoint !== undefined) {
+				if (!params.create) {
+					return {
+						ok: false,
+						action,
+						repoRoot: repo.repoRootReal,
+						text: "switch 'startPoint' requires create=true.",
+					};
+				}
+				const spErr = validateRefName(params.startPoint, "startPoint");
+				if (spErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: spErr };
+			}
 
+			const create = params.create === true;
 			const auth = await authorizeWriteAction(
 				params,
 				ctx,
 				repo.repoRootReal,
-				`Switch to branch "${params.branch}"`,
-				[`branch: ${params.branch}`],
+				create ? `Create and switch to branch "${params.branch}"` : `Switch to branch "${params.branch}"`,
+				[
+					`branch: ${params.branch}`,
+					...(create ? ["create: true"] : []),
+					...(params.startPoint ? [`startPoint: ${params.startPoint}`] : []),
+				],
 			);
 			if (!auth.approved) {
 				return {
@@ -2339,11 +1503,14 @@ export async function executeGitAction(params: GitToolInput, ctx: GitExecutionCo
 				};
 			}
 
+			const args = create ? ["switch", "-c", params.branch] : ["switch", "--", params.branch];
+			if (create && params.startPoint !== undefined) args.push(params.startPoint);
+
 			const res = await withGitRepoLock(repo.gitPaths.commonGitDir, () =>
 				withFileMutationQueue(
 					repo.repoRootReal,
 					async () => {
-						const out = await runGit(["switch", "--", params.branch!], {
+						const out = await runGit(args, {
 							cwd: repo.repoRootReal,
 							timeout: LONG_TIMEOUT_MS,
 						});
@@ -2353,7 +1520,7 @@ export async function executeGitAction(params: GitToolInput, ctx: GitExecutionCo
 								action: "switch",
 								scope: "subtree",
 								paths: [repo.repoRootReal],
-								summary: `git switch ${params.branch}`,
+								summary: `git ${args.join(" ")}`,
 							});
 						}
 						return out;
@@ -2364,83 +1531,13 @@ export async function executeGitAction(params: GitToolInput, ctx: GitExecutionCo
 			return { ok: res.code === 0, action, repoRoot: repo.repoRootReal, text: formatExecOutput(res, "full") };
 		}
 
-		case "tag_create": {
-			if (!params.name) {
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: "tag_create requires 'name'." };
-			}
-			const tagErr = validateTagName(params.name);
-			if (tagErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: tagErr };
-			if (params.ref !== undefined) {
-				const refErr = validateRefName(params.ref, "ref");
-				if (refErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: refErr };
-			}
-
-			const args = ["tag"];
-			if (params.message !== undefined && params.message.trim().length > 0) {
-				args.push("-a", "-m", params.message);
-			}
-			args.push("--", params.name);
-			if (params.ref !== undefined) args.push(params.ref);
-
-			const auth = await authorizeWriteAction(params, ctx, repo.repoRootReal, `Create tag "${params.name}"`, [
-				`tag: ${params.name}`,
-				...(params.ref ? [`ref: ${params.ref}`] : []),
-				...(params.message ? [`message: ${params.message}`] : []),
-			]);
-			if (!auth.approved) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					rejectedByUser: auth.rejectedByUser,
-					text: auth.error,
-				};
-			}
-
-			const res = await withGitRepoLock(repo.gitPaths.commonGitDir, () =>
-				runGit(args, { cwd: repo.repoRootReal, timeout: LOCAL_TIMEOUT_MS }),
-			);
-			return {
-				ok: res.code === 0,
-				action,
-				repoRoot: repo.repoRootReal,
-				text: res.code === 0 ? `Created tag "${params.name}".` : formatExecOutput(res, "full"),
-			};
-		}
-
-		case "tag_delete": {
-			if (!params.name) {
-				return { ok: false, action, repoRoot: repo.repoRootReal, text: "tag_delete requires 'name'." };
-			}
-			const tagErr = validateTagName(params.name);
-			if (tagErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: tagErr };
-
-			const auth = await authorizeWriteAction(params, ctx, repo.repoRootReal, `Delete local tag "${params.name}"`, [
-				`tag: ${params.name}`,
-			]);
-			if (!auth.approved) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					rejectedByUser: auth.rejectedByUser,
-					text: auth.error,
-				};
-			}
-
-			const res = await withGitRepoLock(repo.gitPaths.commonGitDir, () =>
-				runGit(["tag", "-d", "--", params.name!], { cwd: repo.repoRootReal, timeout: LOCAL_TIMEOUT_MS }),
-			);
-			return { ok: res.code === 0, action, repoRoot: repo.repoRootReal, text: formatExecOutput(res, "full") };
-		}
-
-		case "stage_and_commit": {
+		case "commit": {
 			if (!params.files || params.files.length === 0) {
 				return {
 					ok: false,
 					action,
 					repoRoot: repo.repoRootReal,
-					text: "stage_and_commit requires a non-empty explicit 'files' array.",
+					text: "commit requires a non-empty explicit 'files' array.",
 				};
 			}
 			if (!params.message || params.message.trim().length === 0) {
@@ -2448,7 +1545,7 @@ export async function executeGitAction(params: GitToolInput, ctx: GitExecutionCo
 					ok: false,
 					action,
 					repoRoot: repo.repoRootReal,
-					text: "stage_and_commit requires a non-empty 'message'.",
+					text: "commit requires a non-empty 'message'.",
 				};
 			}
 			const scoped = await resolveScopedFiles(params.files, repo, ctx, { mode: "write", forbidRepoRoot: true });
@@ -2538,7 +1635,7 @@ export async function executeGitAction(params: GitToolInput, ctx: GitExecutionCo
 				);
 				await ctx.onWorkspaceMutated?.({
 					repoRoot: repo.repoRootReal,
-					action: "stage_and_commit",
+					action: "commit",
 					scope: upgradeToSubtree ? "subtree" : "exact",
 					paths: upgradeToSubtree ? [repo.repoRootReal] : scoped.resolved.absolutePaths,
 					summary: `git commit (${scoped.resolved.repoRelativePosixPaths.join(", ")})`,
@@ -2568,6 +1665,40 @@ export async function executeGitAction(params: GitToolInput, ctx: GitExecutionCo
 		}
 
 		case "merge": {
+			const step = params.step ?? "start";
+			if (step !== "start" && step !== "continue" && step !== "abort") {
+				return { ok: false, action, repoRoot: repo.repoRootReal, text: `Invalid merge step "${String(step)}".` };
+			}
+			if (step === "continue") {
+				return await runContinueOperation("merge", ["merge", "--continue"], repo, ctx, runGit);
+			}
+			if (step === "abort") {
+				const auth = await authorizeWriteAction(
+					params,
+					ctx,
+					repo.repoRootReal,
+					"Abort in-progress merge (discards conflict resolutions)",
+					["operation: git merge --abort"],
+				);
+				if (!auth.approved) {
+					return {
+						ok: false,
+						action,
+						repoRoot: repo.repoRootReal,
+						rejectedByUser: auth.rejectedByUser,
+						text: auth.error,
+					};
+				}
+				return await runWholeRepoOperation(
+					"merge",
+					["merge", "--abort"],
+					LOCAL_TIMEOUT_MS,
+					repo,
+					ctx,
+					runGit,
+					false,
+				);
+			}
 			if (!params.ref) return { ok: false, action, repoRoot: repo.repoRootReal, text: "merge requires 'ref'." };
 			const refErr = validateRefName(params.ref, "ref");
 			if (refErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: refErr };
@@ -2595,39 +1726,41 @@ export async function executeGitAction(params: GitToolInput, ctx: GitExecutionCo
 			return await runWholeRepoOperation("merge", args, LONG_TIMEOUT_MS, repo, ctx, runGit, true);
 		}
 
-		case "merge_continue": {
-			return await runContinueOperation("merge_continue", ["merge", "--continue"], repo, ctx, runGit);
-		}
-
-		case "merge_abort": {
-			const auth = await authorizeWriteAction(
-				params,
-				ctx,
-				repo.repoRootReal,
-				"Abort in-progress merge (discards conflict resolutions)",
-				["operation: git merge --abort"],
-			);
-			if (!auth.approved) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					rejectedByUser: auth.rejectedByUser,
-					text: auth.error,
-				};
-			}
-			return await runWholeRepoOperation(
-				"merge_abort",
-				["merge", "--abort"],
-				LOCAL_TIMEOUT_MS,
-				repo,
-				ctx,
-				runGit,
-				false,
-			);
-		}
-
 		case "rebase": {
+			const step = params.step ?? "start";
+			if (step !== "start" && step !== "continue" && step !== "abort") {
+				return { ok: false, action, repoRoot: repo.repoRootReal, text: `Invalid rebase step "${String(step)}".` };
+			}
+			if (step === "continue") {
+				return await runContinueOperation("rebase", ["rebase", "--continue"], repo, ctx, runGit);
+			}
+			if (step === "abort") {
+				const auth = await authorizeWriteAction(
+					params,
+					ctx,
+					repo.repoRootReal,
+					"Abort in-progress rebase (discards conflict resolutions)",
+					["operation: git rebase --abort"],
+				);
+				if (!auth.approved) {
+					return {
+						ok: false,
+						action,
+						repoRoot: repo.repoRootReal,
+						rejectedByUser: auth.rejectedByUser,
+						text: auth.error,
+					};
+				}
+				return await runWholeRepoOperation(
+					"rebase",
+					["rebase", "--abort"],
+					LOCAL_TIMEOUT_MS,
+					repo,
+					ctx,
+					runGit,
+					false,
+				);
+			}
 			if (!params.onto) return { ok: false, action, repoRoot: repo.repoRootReal, text: "rebase requires 'onto'." };
 			const refErr = validateRefName(params.onto, "onto");
 			if (refErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: refErr };
@@ -2655,166 +1788,8 @@ export async function executeGitAction(params: GitToolInput, ctx: GitExecutionCo
 			);
 		}
 
-		case "rebase_continue": {
-			return await runContinueOperation("rebase_continue", ["rebase", "--continue"], repo, ctx, runGit);
-		}
-
-		case "rebase_abort": {
-			const auth = await authorizeWriteAction(
-				params,
-				ctx,
-				repo.repoRootReal,
-				"Abort in-progress rebase (discards conflict resolutions)",
-				["operation: git rebase --abort"],
-			);
-			if (!auth.approved) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					rejectedByUser: auth.rejectedByUser,
-					text: auth.error,
-				};
-			}
-			return await runWholeRepoOperation(
-				"rebase_abort",
-				["rebase", "--abort"],
-				LOCAL_TIMEOUT_MS,
-				repo,
-				ctx,
-				runGit,
-				false,
-			);
-		}
-
-		case "cherry_pick": {
-			if (!params.refs || params.refs.length === 0) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					text: "cherry_pick requires a non-empty 'refs' array.",
-				};
-			}
-			for (const ref of params.refs) {
-				const refErr = validateRefName(ref, "cherry_pick ref");
-				if (refErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: refErr };
-			}
-
-			const auth = await authorizeWriteAction(
-				params,
-				ctx,
-				repo.repoRootReal,
-				`Cherry-pick ${params.refs.length} commit(s)`,
-				[`refs: ${params.refs.join(", ")}`, ...(params.noCommit ? ["noCommit: true"] : [])],
-			);
-			if (!auth.approved) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					rejectedByUser: auth.rejectedByUser,
-					text: auth.error,
-				};
-			}
-
-			const args = ["cherry-pick"];
-			if (params.noCommit) args.push("-n");
-			args.push("--", ...params.refs);
-			return await runWholeRepoOperation("cherry_pick", args, LONG_TIMEOUT_MS, repo, ctx, runGit, true);
-		}
-
-		case "cherry_pick_continue": {
-			return await runContinueOperation("cherry_pick_continue", ["cherry-pick", "--continue"], repo, ctx, runGit);
-		}
-
-		case "cherry_pick_abort": {
-			const auth = await authorizeWriteAction(
-				params,
-				ctx,
-				repo.repoRootReal,
-				"Abort in-progress cherry-pick (discards conflict resolutions)",
-				["operation: git cherry-pick --abort"],
-			);
-			if (!auth.approved) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					rejectedByUser: auth.rejectedByUser,
-					text: auth.error,
-				};
-			}
-			return await runWholeRepoOperation(
-				"cherry_pick_abort",
-				["cherry-pick", "--abort"],
-				LOCAL_TIMEOUT_MS,
-				repo,
-				ctx,
-				runGit,
-				false,
-			);
-		}
-
-		case "revert": {
-			if (!params.ref) return { ok: false, action, repoRoot: repo.repoRootReal, text: "revert requires 'ref'." };
-			const refErr = validateRefName(params.ref, "ref");
-			if (refErr) return { ok: false, action, repoRoot: repo.repoRootReal, text: refErr };
-
-			const auth = await authorizeWriteAction(params, ctx, repo.repoRootReal, `Revert commit "${params.ref}"`, [
-				`ref: ${params.ref}`,
-				...(params.noCommit ? ["noCommit: true"] : []),
-			]);
-			if (!auth.approved) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					rejectedByUser: auth.rejectedByUser,
-					text: auth.error,
-				};
-			}
-
-			const args = ["revert", "--no-edit"];
-			if (params.noCommit) args.push("-n");
-			args.push("--", params.ref);
-			return await runWholeRepoOperation("revert", args, LONG_TIMEOUT_MS, repo, ctx, runGit, true);
-		}
-
-		case "revert_continue": {
-			return await runContinueOperation("revert_continue", ["revert", "--continue"], repo, ctx, runGit);
-		}
-
-		case "revert_abort": {
-			const auth = await authorizeWriteAction(
-				params,
-				ctx,
-				repo.repoRootReal,
-				"Abort in-progress revert (discards conflict resolutions)",
-				["operation: git revert --abort"],
-			);
-			if (!auth.approved) {
-				return {
-					ok: false,
-					action,
-					repoRoot: repo.repoRootReal,
-					rejectedByUser: auth.rejectedByUser,
-					text: auth.error,
-				};
-			}
-			return await runWholeRepoOperation(
-				"revert_abort",
-				["revert", "--abort"],
-				LOCAL_TIMEOUT_MS,
-				repo,
-				ctx,
-				runGit,
-				false,
-			);
-		}
-
-		case "mark_resolved": {
-			return await handleMarkResolved(params, repo, ctx, runGit);
+		case "resolve": {
+			return await handleResolve(params, repo, ctx, runGit);
 		}
 
 		case "restore": {
@@ -2893,201 +1868,8 @@ export async function executeGitAction(params: GitToolInput, ctx: GitExecutionCo
 	}
 }
 
-async function handleInit(params: GitToolInput, ctx: GitExecutionContext, runGit: GitRunner): Promise<GitActionResult> {
-	const cwdReal = await resolveRealPathWithMissingTail(ctx.cwd);
-	const cwdKey = toCanonicalKey(cwdReal);
-
-	const rawTarget = params.targetDir && params.targetDir.trim().length > 0 ? params.targetDir : ".";
-	if (hasGitSegment(rawTarget)) {
-		return { ok: false, action: "init", text: `targetDir "${rawTarget}" must not point inside .git.` };
-	}
-	const absTarget = await resolveInputPath(rawTarget, ctx.cwd, ctx, "write");
-	const realTarget = await resolveRealPathWithMissingTail(absTarget);
-	const targetKey = toCanonicalKey(realTarget);
-	if (!isCanonicalKeyWithin(cwdKey, targetKey)) {
-		return { ok: false, action: "init", text: `targetDir "${rawTarget}" resolves outside cwd "${ctx.cwd}".` };
-	}
-	if (hasGitSegment(relative(cwdReal, realTarget))) {
-		return { ok: false, action: "init", text: `targetDir "${rawTarget}" must not resolve inside .git.` };
-	}
-	if (existsSync(join(realTarget, ".git"))) {
-		return { ok: false, action: "init", text: `Target directory "${realTarget}" is already a Git repository root.` };
-	}
-
-	if (params.initialBranch !== undefined) {
-		const syncErr = validateBranchNameSync(params.initialBranch);
-		if (syncErr) return { ok: false, action: "init", text: syncErr };
-		const checkRes = await runGit(["check-ref-format", `refs/heads/${params.initialBranch}`], {
-			cwd: cwdReal,
-			timeout: LOCAL_TIMEOUT_MS,
-		});
-		if (checkRes.code !== 0) {
-			return { ok: false, action: "init", text: `Invalid initialBranch "${params.initialBranch}".` };
-		}
-	}
-
-	const auth = await authorizeWriteAction(
-		params,
-		ctx,
-		realTarget,
-		`Initialize git repository in ${relative(cwdReal, realTarget) || "."}`,
-		[`targetDir: ${realTarget}`, ...(params.initialBranch ? [`initialBranch: ${params.initialBranch}`] : [])],
-	);
-	if (!auth.approved) {
-		return { ok: false, action: "init", rejectedByUser: auth.rejectedByUser, text: auth.error };
-	}
-
-	const args = ["init"];
-	if (params.initialBranch !== undefined) args.push("-b", params.initialBranch);
-	args.push("--", realTarget);
-
-	const res = await withFileMutationQueue(
-		realTarget,
-		async () => {
-			const out = await runGit(args, { cwd: cwdReal, timeout: LOCAL_TIMEOUT_MS });
-			if (out.code === 0) {
-				await ctx.onWorkspaceMutated?.({
-					repoRoot: realTarget,
-					action: "init",
-					scope: "subtree",
-					paths: [realTarget],
-					summary: `git init ${relative(cwdReal, realTarget) || "."}`,
-				});
-			}
-			return out;
-		},
-		{ mode: "subtree" },
-	);
-
-	return {
-		ok: res.code === 0,
-		action: "init",
-		repoRoot: realTarget,
-		text: formatExecOutput(res, "full"),
-	};
-}
-
-async function handleClone(
-	params: GitToolInput,
-	ctx: GitExecutionContext,
-	runGit: GitRunner,
-): Promise<GitActionResult> {
-	if (!params.url || !params.targetDir) {
-		return { ok: false, action: "clone", text: "clone requires 'url' and 'targetDir'." };
-	}
-	const urlCheck = validateGitRemoteUrl(params.url);
-	if (!urlCheck.ok) return { ok: false, action: "clone", text: urlCheck.error };
-
-	if (params.branch !== undefined) {
-		const branchErr = validateBranchNameSync(params.branch);
-		if (branchErr) return { ok: false, action: "clone", text: branchErr };
-	}
-	const depthRes = getPositiveInt(params.depth, "depth");
-	if (!depthRes.ok) return { ok: false, action: "clone", text: depthRes.error };
-
-	const cwdReal = await resolveRealPathWithMissingTail(ctx.cwd);
-	const cwdKey = toCanonicalKey(cwdReal);
-	if (hasGitSegment(params.targetDir)) {
-		return { ok: false, action: "clone", text: `targetDir "${params.targetDir}" must not reference .git.` };
-	}
-	const absTarget = await resolveInputPath(params.targetDir, ctx.cwd, ctx, "write");
-	const realTarget = await resolveRealPathWithMissingTail(absTarget);
-	const targetKey = toCanonicalKey(realTarget);
-	if (!isCanonicalKeyWithin(cwdKey, targetKey)) {
-		return { ok: false, action: "clone", text: `targetDir "${params.targetDir}" resolves outside cwd "${ctx.cwd}".` };
-	}
-	if (hasGitSegment(relative(cwdReal, realTarget))) {
-		return { ok: false, action: "clone", text: `targetDir "${params.targetDir}" resolves inside .git.` };
-	}
-	if (existsSync(realTarget)) {
-		const st = await lstat(realTarget);
-		if (!st.isDirectory()) {
-			return {
-				ok: false,
-				action: "clone",
-				text: `targetDir "${params.targetDir}" already exists and is not a directory.`,
-			};
-		}
-		const entries = await readdir(realTarget);
-		if (entries.length > 0) {
-			return {
-				ok: false,
-				action: "clone",
-				text: `targetDir "${params.targetDir}" already exists and is not empty.`,
-			};
-		}
-	}
-
-	const displayTarget = relative(cwdReal, realTarget) || ".";
-	const auth = await authorizeWriteAction(
-		params,
-		ctx,
-		realTarget,
-		`Clone ${redactGitCredentials(urlCheck.url, "full")} into ${displayTarget}`,
-		[
-			`url: ${redactGitCredentials(urlCheck.url, "full")}`,
-			`targetDir: ${displayTarget}`,
-			...(params.branch ? [`branch: ${params.branch}`] : []),
-			...(depthRes.value !== undefined ? [`depth: ${depthRes.value}`] : []),
-		],
-	);
-	if (!auth.approved) {
-		return { ok: false, action: "clone", rejectedByUser: auth.rejectedByUser, text: auth.error };
-	}
-
-	const baseArgs = ["clone"];
-	if (params.branch !== undefined) baseArgs.push("--branch", params.branch);
-	if (depthRes.value !== undefined) baseArgs.push("--depth", String(depthRes.value));
-	baseArgs.push("--", urlCheck.url, realTarget);
-
-	const outcome = await runWithOptionalAskpassRetry({
-		action: "clone",
-		ctx,
-		runGit,
-		configCwd: cwdReal,
-		remoteUrl: urlCheck.url,
-		executeAttempt: (prefixArgs, extraEnv) =>
-			withFileMutationQueue(
-				realTarget,
-				async () => {
-					const out = await runGit([...prefixArgs, ...baseArgs], {
-						cwd: cwdReal,
-						timeout: LONG_TIMEOUT_MS,
-						extraEnv,
-					});
-					if (out.code === 0) {
-						await ctx.onWorkspaceMutated?.({
-							repoRoot: realTarget,
-							action: "clone",
-							scope: "subtree",
-							paths: [realTarget],
-							summary: `git clone -> ${displayTarget}`,
-						});
-					}
-					return out;
-				},
-				{ mode: "subtree" },
-			),
-	});
-
-	if (outcome.result.code !== 0) {
-		return {
-			ok: false,
-			action: "clone",
-			repoRoot: realTarget,
-			authErrorKind: outcome.authErrorKind,
-			text: outcome.authErrorKind
-				? formatAuthGuidance(outcome.authErrorKind, outcome.result.stderr)
-				: formatExecOutput(outcome.result, "full"),
-		};
-	}
-	const baseText = formatExecOutput(outcome.result, "full");
-	const text = outcome.persistenceNote ? `${baseText}\n${outcome.persistenceNote}` : baseText;
-	return { ok: true, action: "clone", repoRoot: realTarget, text };
-}
-
 async function runWholeRepoOperation(
-	action: GitWriteAction,
+	action: GitAction,
 	args: readonly string[],
 	timeout: number,
 	repo: ResolvedRepoContext,
@@ -3130,7 +1912,7 @@ async function runWholeRepoOperation(
 }
 
 async function runContinueOperation(
-	action: "merge_continue" | "rebase_continue" | "cherry_pick_continue" | "revert_continue",
+	action: "merge" | "rebase",
 	args: readonly string[],
 	repo: ResolvedRepoContext,
 	ctx: GitExecutionContext,
@@ -3143,17 +1925,13 @@ async function runContinueOperation(
 			action,
 			repoRoot: repo.repoRootReal,
 			conflicts: unresolved,
-			text: `Cannot run ${action}: unresolved conflicts remain.\n\n${formatConflictsText(unresolved)}`,
+			text: `Cannot continue ${action}: unresolved conflicts remain.\n\n${formatConflictsText(unresolved)}`,
 		};
 	}
 
-	const auth = await authorizeWriteAction(
-		{ action },
-		ctx,
-		repo.repoRootReal,
-		`Continue ${action.replace("_continue", "")}`,
-		[`operation: git ${args.join(" ")}`],
-	);
+	const auth = await authorizeWriteAction({ action, step: "continue" }, ctx, repo.repoRootReal, `Continue ${action}`, [
+		`operation: git ${args.join(" ")}`,
+	]);
 	if (!auth.approved) {
 		return { ok: false, action, repoRoot: repo.repoRootReal, rejectedByUser: auth.rejectedByUser, text: auth.error };
 	}
@@ -3188,7 +1966,7 @@ async function getUnmergedStagesForFiles(
 	return stagesByFile;
 }
 
-async function handleMarkResolved(
+async function handleResolve(
 	params: GitToolInput,
 	repo: ResolvedRepoContext,
 	ctx: GitExecutionContext,
@@ -3197,23 +1975,41 @@ async function handleMarkResolved(
 	if (!params.files || params.files.length === 0) {
 		return {
 			ok: false,
-			action: "mark_resolved",
+			action: "resolve",
 			repoRoot: repo.repoRootReal,
-			text: "mark_resolved requires a non-empty explicit 'files' array.",
+			text: "resolve requires a non-empty explicit 'files' array.",
 		};
 	}
 	const resolution = params.resolution ?? "stage";
 	if (resolution !== "stage" && resolution !== "remove" && resolution !== "ours" && resolution !== "theirs") {
 		return {
 			ok: false,
-			action: "mark_resolved",
+			action: "resolve",
 			repoRoot: repo.repoRootReal,
-			text: `Invalid mark_resolved resolution "${String(resolution)}".`,
+			text: `Invalid resolve resolution "${String(resolution)}".`,
 		};
 	}
 
 	const scoped = await resolveScopedFiles(params.files, repo, ctx, { mode: "write", forbidRepoRoot: true });
-	if (!scoped.ok) return { ok: false, action: "mark_resolved", repoRoot: repo.repoRootReal, text: scoped.error };
+	if (!scoped.ok) return { ok: false, action: "resolve", repoRoot: repo.repoRootReal, text: scoped.error };
+
+	// Fast pre-check before prompting: every target file must currently be in an unmerged conflict state.
+	const preCheckStages = await getUnmergedStagesForFiles(
+		repo.repoRootReal,
+		scoped.resolved.repoRelativePosixPaths,
+		runGit,
+	);
+	for (const relPath of scoped.resolved.repoRelativePosixPaths) {
+		const stages = preCheckStages.get(relPath);
+		if (!stages || stages.size === 0) {
+			return {
+				ok: false,
+				action: "resolve",
+				repoRoot: repo.repoRootReal,
+				text: `Cannot resolve "${relPath}" (${resolution}): file is not in an unmerged conflict state.`,
+			};
+		}
+	}
 
 	const inProgress = detectInProgressOperations(repo.gitPaths.gitDir);
 	const isRebaseLike = inProgress.includes("rebase") || inProgress.includes("cherry-pick");
@@ -3233,13 +2029,13 @@ async function handleMarkResolved(
 		params,
 		ctx,
 		repo.repoRootReal,
-		`Mark ${scoped.resolved.repoRelativePosixPaths.length} file(s) resolved (${resolution})`,
+		`Resolve ${scoped.resolved.repoRelativePosixPaths.length} conflicted file(s) (${resolution})`,
 		previewLines,
 	);
 	if (!auth.approved) {
 		return {
 			ok: false,
-			action: "mark_resolved",
+			action: "resolve",
 			repoRoot: repo.repoRootReal,
 			rejectedByUser: auth.rejectedByUser,
 			text: auth.error,
@@ -3248,6 +2044,24 @@ async function handleMarkResolved(
 
 	return await withGitRepoLock(repo.gitPaths.commonGitDir, () =>
 		withOrderedFileLocks(scoped.resolved.absolutePaths, "exact", async () => {
+			// Re-verify inside the lock that every target file is still in an unmerged conflict state.
+			const stagesByFile = await getUnmergedStagesForFiles(
+				repo.repoRootReal,
+				scoped.resolved.repoRelativePosixPaths,
+				runGit,
+			);
+			for (const relPath of scoped.resolved.repoRelativePosixPaths) {
+				const stages = stagesByFile.get(relPath);
+				if (!stages || stages.size === 0) {
+					return {
+						ok: false,
+						action: "resolve",
+						repoRoot: repo.repoRootReal,
+						text: `Cannot resolve "${relPath}" (${resolution}): file is not in an unmerged conflict state.`,
+					};
+				}
+			}
+
 			if (resolution === "stage") {
 				for (let i = 0; i < scoped.resolved.absolutePaths.length; i++) {
 					const absPath = scoped.resolved.absolutePaths[i]!;
@@ -3255,7 +2069,7 @@ async function handleMarkResolved(
 					if (!existsSync(absPath)) {
 						return {
 							ok: false,
-							action: "mark_resolved",
+							action: "resolve",
 							repoRoot: repo.repoRootReal,
 							text: `Cannot stage "${relPath}": file does not exist. Use resolution="remove" to delete it.`,
 						};
@@ -3268,9 +2082,9 @@ async function handleMarkResolved(
 							if (markerLine !== undefined) {
 								return {
 									ok: false,
-									action: "mark_resolved",
+									action: "resolve",
 									repoRoot: repo.repoRootReal,
-									text: `Cannot mark "${relPath}" resolved: conflict marker still present at line ${markerLine}.`,
+									text: `Cannot resolve "${relPath}": conflict marker still present at line ${markerLine}.`,
 								};
 							}
 						}
@@ -3282,11 +2096,11 @@ async function handleMarkResolved(
 				});
 				return {
 					ok: addRes.code === 0,
-					action: "mark_resolved",
+					action: "resolve",
 					repoRoot: repo.repoRootReal,
 					text:
 						addRes.code === 0
-							? `Marked resolved (staged): ${scoped.resolved.repoRelativePosixPaths.join(", ")}`
+							? `Resolved (staged): ${scoped.resolved.repoRelativePosixPaths.join(", ")}`
 							: formatExecOutput(addRes, "full"),
 				};
 			}
@@ -3299,7 +2113,7 @@ async function handleMarkResolved(
 				if (rmRes.code === 0) {
 					await ctx.onWorkspaceMutated?.({
 						repoRoot: repo.repoRootReal,
-						action: "mark_resolved",
+						action: "resolve",
 						scope: "exact",
 						paths: scoped.resolved.absolutePaths,
 						summary: `git rm ${scoped.resolved.repoRelativePosixPaths.join(", ")}`,
@@ -3307,36 +2121,23 @@ async function handleMarkResolved(
 				}
 				return {
 					ok: rmRes.code === 0,
-					action: "mark_resolved",
+					action: "resolve",
 					repoRoot: repo.repoRootReal,
 					text:
 						rmRes.code === 0
-							? `Marked resolved (removed): ${scoped.resolved.repoRelativePosixPaths.join(", ")}`
+							? `Resolved (removed): ${scoped.resolved.repoRelativePosixPaths.join(", ")}`
 							: formatExecOutput(rmRes, "full"),
 				};
 			}
 
 			// resolution === "ours" | "theirs"
 			const requiredStage = resolution === "ours" ? 2 : 3;
-			const stagesByFile = await getUnmergedStagesForFiles(
-				repo.repoRootReal,
-				scoped.resolved.repoRelativePosixPaths,
-				runGit,
-			);
 			for (const relPath of scoped.resolved.repoRelativePosixPaths) {
 				const stages = stagesByFile.get(relPath);
-				if (!stages || stages.size === 0) {
+				if (!stages || !stages.has(requiredStage)) {
 					return {
 						ok: false,
-						action: "mark_resolved",
-						repoRoot: repo.repoRootReal,
-						text: `Cannot apply --${resolution} to "${relPath}": file is not in an unmerged conflict state.`,
-					};
-				}
-				if (!stages.has(requiredStage)) {
-					return {
-						ok: false,
-						action: "mark_resolved",
+						action: "resolve",
 						repoRoot: repo.repoRootReal,
 						text: `Cannot apply --${resolution} to "${relPath}": stage ${requiredStage} does not exist (file was deleted on that side; use resolution="remove" or the other side).`,
 					};
@@ -3355,7 +2156,7 @@ async function handleMarkResolved(
 			if (checkoutRes.code !== 0) {
 				return {
 					ok: false,
-					action: "mark_resolved",
+					action: "resolve",
 					repoRoot: repo.repoRootReal,
 					text: formatExecOutput(checkoutRes, "full"),
 				};
@@ -3366,18 +2167,18 @@ async function handleMarkResolved(
 			});
 			await ctx.onWorkspaceMutated?.({
 				repoRoot: repo.repoRootReal,
-				action: "mark_resolved",
+				action: "resolve",
 				scope: "exact",
 				paths: scoped.resolved.absolutePaths,
 				summary: `git checkout --${resolution} + add (${scoped.resolved.repoRelativePosixPaths.join(", ")})`,
 			});
 			return {
 				ok: addRes.code === 0,
-				action: "mark_resolved",
+				action: "resolve",
 				repoRoot: repo.repoRootReal,
 				text:
 					addRes.code === 0
-						? `Marked resolved (--${resolution}): ${scoped.resolved.repoRelativePosixPaths.join(", ")}`
+						? `Resolved (--${resolution}): ${scoped.resolved.repoRelativePosixPaths.join(", ")}`
 						: formatExecOutput(addRes, "full"),
 			};
 		}),

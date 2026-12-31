@@ -1,4 +1,4 @@
-// Built-in collab extension: registers the default-active main git tool, /collab mode toggle, and turn-stop rejection guards.
+// Built-in collab extension: registers the collab-only 8-action git tool (defaultActive: false), /collab mode toggle, and turn-stop rejection guards.
 
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "../../core/extensions/types.ts";
 import type { ReadonlySessionManager } from "../../core/session-manager.ts";
@@ -58,7 +58,23 @@ function readPersistedCollabEnabled(sessionManager: ReadonlySessionManager): boo
 	return undefined;
 }
 
-function restoreCollabState(ctx: ExtensionContext, cliCollabFlag: boolean, cliAllowDeleteFlag: boolean): void {
+function syncCollabActiveTools(pi: ExtensionAPI, collabEnabled: boolean): void {
+	const active = pi.getActiveTools();
+	if (collabEnabled) {
+		if (!active.includes("git")) {
+			pi.setActiveTools([...active, "git"]);
+		}
+	} else if (active.includes("git")) {
+		pi.setActiveTools(active.filter((name) => name !== "git"));
+	}
+}
+
+function restoreCollabState(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	cliCollabFlag: boolean,
+	cliAllowDeleteFlag: boolean,
+): void {
 	const state = getOrCreateCollabState(ctx.sessionManager);
 	const persisted = readPersistedCollabEnabled(ctx.sessionManager);
 	if (cliCollabFlag) {
@@ -70,6 +86,7 @@ function restoreCollabState(ctx: ExtensionContext, cliCollabFlag: boolean, cliAl
 	}
 	state.allowDelete = cliAllowDeleteFlag;
 	state.rejectedInCurrentMainTurn = false;
+	syncCollabActiveTools(pi, state.collabEnabled);
 }
 
 /** Create the built-in collab extension factory. */
@@ -118,8 +135,9 @@ export const collabExtension: ExtensionFactory = (pi: ExtensionAPI) => {
 			if (subcommand === "off") {
 				state.collabEnabled = false;
 				state.rejectedInCurrentMainTurn = false;
+				syncCollabActiveTools(pi, false);
 				pi.appendEntry(COLLAB_MODE_ENTRY_TYPE, { collabEnabled: false });
-				ctx.ui.notify("Collaboration mode disabled (single-agent tiered git permissions restored).", "info");
+				ctx.ui.notify("Collaboration mode disabled (collab git tool deactivated).", "info");
 				return;
 			}
 
@@ -129,8 +147,12 @@ export const collabExtension: ExtensionFactory = (pi: ExtensionAPI) => {
 					return;
 				}
 				state.collabEnabled = true;
+				syncCollabActiveTools(pi, true);
 				pi.appendEntry(COLLAB_MODE_ENTRY_TYPE, { collabEnabled: true });
-				ctx.ui.notify("Collaboration mode enabled (all 28 git write actions require confirmation).", "info");
+				ctx.ui.notify(
+					"Collaboration mode enabled (8-action collab git tool active, all actions require confirmation).",
+					"info",
+				);
 				return;
 			}
 
@@ -139,11 +161,11 @@ export const collabExtension: ExtensionFactory = (pi: ExtensionAPI) => {
 	});
 
 	pi.on("session_start", (_event, ctx) => {
-		restoreCollabState(ctx, pi.getFlag("collab") === true, pi.getFlag("allow-delete") === true);
+		restoreCollabState(pi, ctx, pi.getFlag("collab") === true, pi.getFlag("allow-delete") === true);
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
-		restoreCollabState(ctx, false, pi.getFlag("allow-delete") === true);
+		restoreCollabState(pi, ctx, false, pi.getFlag("allow-delete") === true);
 	});
 
 	pi.on("agent_start", (_event, ctx) => {

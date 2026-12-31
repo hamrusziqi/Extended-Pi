@@ -1,17 +1,12 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/compat";
-import {
-	GIT_MAIN_ACTIONS,
-	GIT_READONLY_ACTIONS,
-	gitMainToolSchema,
-	gitReadonlyToolSchema,
-} from "@earendil-works/pi-collab";
+import { GIT_ACTIONS, gitToolSchema } from "@earendil-works/pi-collab";
 import { afterEach, describe, expect, it } from "vitest";
 import { execCommand } from "../../src/core/exec.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { DEFAULT_TOOL_NAMES } from "../../src/core/settings-manager.ts";
-import { createMainGitToolDefinition, createSubagentGitToolDefinition } from "../../src/core/tools/git.ts";
+import { createMainGitToolDefinition } from "../../src/core/tools/git.ts";
 import { requestGitCredentialsDialog } from "../../src/extensions/collab/git-credential-dialog.ts";
 import { collabExtension, getCollabSessionState, isCollabActive } from "../../src/extensions/collab/index.ts";
 import { createHarness, createTestUiContext, getToolResult, type Harness } from "./harness.ts";
@@ -67,8 +62,8 @@ function collectForbiddenStrictKeywords(schema: unknown, path = "$"): string[] {
 	return hits;
 }
 
-describe("builtin:collab and git tool integration suite", () => {
-	it("activates git by default via builtin:collab without mutating core DEFAULT_TOOL_NAMES", async () => {
+describe("builtin:collab and slim 8-action collab-only git tool suite", () => {
+	it("keeps git inactive by default in single-agent mode (defaultActive: false) and preserves DEFAULT_TOOL_NAMES", async () => {
 		expect(DEFAULT_TOOL_NAMES).toEqual(["read", "bash", "edit", "write"]);
 
 		const harness = await createHarness({
@@ -77,100 +72,29 @@ describe("builtin:collab and git tool integration suite", () => {
 		harnesses.push(harness);
 		await harness.session.bindExtensions({});
 
-		expect(harness.session.getActiveToolNames()).toContain("git");
+		expect(harness.session.getActiveToolNames()).not.toContain("git");
+		expect(harness.session.getToolDefinition("git")?.defaultActive).toBe(false);
 		expect(harness.session.getToolDefinition("git")?.executionMode).toBe("sequential");
 	});
 
-	it("enforces physical schema isolation (37 main vs 9 readonly) and strict JSON Schema compatibility", () => {
+	it("exposes exactly the 8 core mutation actions and passes strict JSON Schema checks", () => {
 		const mainDef = createMainGitToolDefinition(process.cwd());
-		const subDef = createSubagentGitToolDefinition(process.cwd());
-
-		const mainActionEnum = (mainDef.parameters as unknown as { properties: { action: { enum: string[] } } })
-			.properties.action.enum;
-		const subActionEnum = (subDef.parameters as unknown as { properties: { action: { enum: string[] } } }).properties
+		const actionEnum = (mainDef.parameters as unknown as { properties: { action: { enum: string[] } } }).properties
 			.action.enum;
 
-		expect(mainActionEnum).toEqual([...GIT_MAIN_ACTIONS]);
-		expect(subActionEnum).toEqual([...GIT_READONLY_ACTIONS]);
-		expect(subActionEnum).not.toContain("push");
-		expect(subActionEnum).not.toContain("stage_and_commit");
-		expect(collectForbiddenStrictKeywords(gitMainToolSchema)).toEqual([]);
-		expect(collectForbiddenStrictKeywords(gitReadonlyToolSchema)).toEqual([]);
+		expect(actionEnum).toEqual([...GIT_ACTIONS]);
+		expect(actionEnum).toHaveLength(8);
+		expect(collectForbiddenStrictKeywords(gitToolSchema)).toEqual([]);
 	});
 
-	it("applies tiered single-agent permissions (free reversible writes vs gated high-risk writes) and CI non-UI bypass", async () => {
+	it("dynamically activates git on /collab on, gates all 8 actions, short-circuits + stops turn on reject, and deactivates git on /collab off", async () => {
 		const harness = await createHarness({
 			extensionFactories: [{ name: "collab", factory: collabExtension, replaceable: true }],
 		});
 		harnesses.push(harness);
 		await initTempRepo(harness.tempDir);
 
-		const selectCalls: Array<{ title: string; options: string[] }> = [];
-		await harness.session.bindExtensions({
-			mode: "rpc",
-			uiContext: createTestUiContext({
-				select: async (title, options) => {
-					selectCalls.push({ title, options });
-					return options[0]; // Approve ("1. Yes")
-				},
-			}),
-		});
-
-		// Regular reversible write (branch_create) runs without approval in single-agent mode.
-		harness.setResponses([
-			fauxAssistantMessage([fauxToolCall("git", { action: "branch_create", name: "feat-free" })], {
-				stopReason: "toolUse",
-			}),
-			fauxAssistantMessage("Created branch."),
-		]);
-		await harness.session.prompt("Create branch feat-free");
-		expect(getToolResult(harness, "git").isError).toBe(false);
-		expect(selectCalls).toHaveLength(0);
-
-		// Normal run omits stoppedByExtension on agent_settled.
-		const settledEvents = harness.eventsOfType("agent_settled");
-		expect(settledEvents).toHaveLength(1);
-		expect("stoppedByExtension" in settledEvents[0]!).toBe(false);
-
-		// High-risk write (unstaged restore) prompts in interactive/RPC mode.
-		writeFileSync(join(harness.tempDir, "README.md"), "dirty\n", "utf8");
-		harness.setResponses([
-			fauxAssistantMessage([fauxToolCall("git", { action: "restore", files: ["README.md"] })], {
-				stopReason: "toolUse",
-			}),
-			fauxAssistantMessage("Restored README.md."),
-		]);
-		await harness.session.prompt("Restore README.md");
-		expect(getToolResult(harness, "git").isError).toBe(false);
-		expect(selectCalls).toHaveLength(1);
-
-		// Non-UI single-agent mode runs high-risk write without prompting.
-		const headlessHarness = await createHarness({
-			extensionFactories: [{ name: "collab", factory: collabExtension, replaceable: true }],
-		});
-		harnesses.push(headlessHarness);
-		await initTempRepo(headlessHarness.tempDir);
-		await headlessHarness.session.bindExtensions({ mode: "print" });
-
-		writeFileSync(join(headlessHarness.tempDir, "README.md"), "dirty-ci\n", "utf8");
-		headlessHarness.setResponses([
-			fauxAssistantMessage([fauxToolCall("git", { action: "restore", files: ["README.md"] })], {
-				stopReason: "toolUse",
-			}),
-			fauxAssistantMessage("Done in print mode."),
-		]);
-		await headlessHarness.session.prompt("Restore in CI");
-		expect(getToolResult(headlessHarness, "git").isError).toBe(false);
-	});
-
-	it("toggles /collab on (all 28 writes gated) and /collab off (tiered restored), and short-circuits + stops turn on reject", async () => {
-		const harness = await createHarness({
-			extensionFactories: [{ name: "collab", factory: collabExtension, replaceable: true }],
-		});
-		harnesses.push(harness);
-		await initTempRepo(harness.tempDir);
-
-		let nextSelectChoice: "yes" | "no" | "undefined" = "no";
+		let nextSelectChoice: "yes" | "no" | "undefined" = "yes";
 		const selectPrompts: string[] = [];
 		const notifications: string[] = [];
 
@@ -190,36 +114,57 @@ describe("builtin:collab and git tool integration suite", () => {
 		expect(collabCommand).toBeDefined();
 		const cmdCtx = harness.session.extensionRunner.createCommandContext();
 
-		// Turn collab ON.
+		// Initially single-agent mode: git tool is NOT active.
+		expect(isCollabActive(harness.sessionManager)).toBe(false);
+		expect(harness.session.getActiveToolNames()).not.toContain("git");
+
+		// Turn collab ON -> git tool dynamically activates.
 		await collabCommand!.handler("on", cmdCtx);
 		expect(isCollabActive(harness.sessionManager)).toBe(true);
+		expect(harness.session.getActiveToolNames()).toContain("git");
 		expect(notifications.at(-1)).toMatch(/enabled/i);
 
-		// Multi-tool turn: first git write rejected -> second git write is short-circuited without prompt, and turn stops immediately!
+		// Approved write runs cleanly and omits stoppedByExtension on agent_settled.
+		nextSelectChoice = "yes";
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("git", { action: "switch", branch: "feat-collab", create: true })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("Switched to feat-collab."),
+		]);
+		await harness.session.prompt("Create and switch to feat-collab");
+		expect(getToolResult(harness, "git").isError).toBe(false);
+		expect(selectPrompts).toHaveLength(1);
+		const normalSettled = harness.eventsOfType("agent_settled").at(-1);
+		expect(normalSettled).toEqual({ type: "agent_settled", aborted: false });
+
+		// Multi-tool turn: first git write rejected -> second tool short-circuited without prompt, turn stops immediately.
+		selectPrompts.length = 0;
 		nextSelectChoice = "no";
 		harness.setResponses([
 			fauxAssistantMessage(
 				[
-					fauxToolCall("git", { action: "branch_create", name: "rejected-1" }),
-					fauxToolCall("git", { action: "branch_create", name: "skipped-2" }),
+					fauxToolCall("git", { action: "switch", branch: "rejected-1", create: true }),
+					fauxToolCall("git", { action: "switch", branch: "skipped-2", create: true }),
 				],
 				{ stopReason: "toolUse" },
 			),
-			// This second LLM response MUST NOT be consumed because turn_end returned { stop: true }.
 			fauxAssistantMessage("Should never run after rejection"),
 		]);
 		await harness.session.prompt("Create two branches");
-
 		expect(selectPrompts).toHaveLength(1);
 		expect(harness.getPendingResponseCount()).toBe(1);
-		const settledAfterReject = harness.eventsOfType("agent_settled").at(-1);
-		expect(settledAfterReject).toEqual({ type: "agent_settled", aborted: false, stoppedByExtension: true });
+		expect(harness.eventsOfType("agent_settled").at(-1)).toEqual({
+			type: "agent_settled",
+			aborted: false,
+			stoppedByExtension: true,
+		});
 
 		// RPC select returning undefined must fail-closed (reject + stop turn).
 		selectPrompts.length = 0;
 		nextSelectChoice = "undefined";
 		harness.setResponses([
-			fauxAssistantMessage([fauxToolCall("git", { action: "branch_create", name: "undefined-choice" })], {
+			fauxAssistantMessage([fauxToolCall("git", { action: "switch", branch: "undefined-choice", create: true })], {
 				stopReason: "toolUse",
 			}),
 			fauxAssistantMessage("Should not run"),
@@ -229,20 +174,10 @@ describe("builtin:collab and git tool integration suite", () => {
 		expect(getToolResult(harness, "git").isError).toBe(true);
 		expect(harness.getPendingResponseCount()).toBe(1);
 
-		// Turn collab OFF -> reversible write no longer prompts!
+		// Turn collab OFF -> git tool is dynamically deactivated again.
 		await collabCommand!.handler("off", cmdCtx);
 		expect(isCollabActive(harness.sessionManager)).toBe(false);
-
-		selectPrompts.length = 0;
-		harness.setResponses([
-			fauxAssistantMessage([fauxToolCall("git", { action: "branch_create", name: "after-off" })], {
-				stopReason: "toolUse",
-			}),
-			fauxAssistantMessage("Branch created after /collab off."),
-		]);
-		await harness.session.prompt("Create branch after off");
-		expect(selectPrompts).toHaveLength(0);
-		expect(getToolResult(harness, "git").isError).toBe(false);
+		expect(harness.session.getActiveToolNames()).not.toContain("git");
 	});
 
 	it("never falls back to plaintext ctx.ui.input for Layer 3 git credentials in RPC mode", async () => {
@@ -304,7 +239,6 @@ describe("builtin:collab and git tool integration suite", () => {
 			globalThis.gc();
 			expect(ref.deref()).toBeUndefined();
 		} else {
-			// WeakMap isolation verified even without --expose-gc.
 			const smA = SessionManager.inMemory();
 			const smB = SessionManager.inMemory();
 			expect(isCollabActive(smA)).toBe(false);
